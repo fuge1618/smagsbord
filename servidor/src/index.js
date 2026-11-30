@@ -46,6 +46,12 @@ export default {
       const r = await cocina.guardar(String(b.perfil || ""), String(b.receta || ""), !!b.quitar);
       return json(r, r.error ? 400 : 200);
     }
+    const mb = u.pathname.match(/^\/receta\/([\w-]{8,40})\/borrar$/);
+    if (mb && req.method === "POST") {
+      let b; try { b = await req.json(); } catch (_) { return json({ error: "Pedido mal formado." }, 400); }
+      const r = await cocina.borrar(mb[1], String(b.perfil || ""));
+      return json(r, r.error ? 403 : 200);
+    }
     const mr = u.pathname.match(/^\/receta\/([\w-]{8,40})$/);
     if (mr && req.method === "GET") { const r = await cocina.receta(mr[1]); return r ? json(r) : json({ error: "No encuentro esa receta." }, 404); }
     if (u.pathname === "/recetas" && req.method === "POST") {
@@ -78,6 +84,8 @@ export class Cocina extends DurableObject {
     q.exec("CREATE TABLE IF NOT EXISTS guardadas(perfil TEXT, receta TEXT, t INTEGER, PRIMARY KEY(perfil, receta))");
     for (const c of ["perfil TEXT", "fuente TEXT", "receta TEXT"]) { try { q.exec("ALTER TABLE pedidos ADD COLUMN " + c); } catch (_) {} }
     try { q.exec("ALTER TABLE recetas ADD COLUMN foto TEXT"); } catch (_) {}
+    // Quiénes esperan cada pedido: si dos personas (o la misma, dos veces) mandan lo mismo mientras se arma, comparten un solo pedido.
+    q.exec("CREATE TABLE IF NOT EXISTS esperan(pedido TEXT, perfil TEXT, PRIMARY KEY(pedido, perfil))");
   }
 
   async pedir(p) {
@@ -89,6 +97,10 @@ export class Cocina extends DurableObject {
     if (fuente) {
       const ya = sql.exec("SELECT id,datos FROM recetas WHERE fuente=? LIMIT 1", fuente).toArray()[0];
       if (ya) { if (p.perfil) sql.exec("INSERT OR IGNORE INTO guardadas(perfil,receta,t) VALUES(?,?,?)", p.perfil, ya.id, Date.now()); return { estado: "lista", receta: ya.id, salida: ya.datos, repetida: true }; }
+    }
+    if (fuente) {
+      const enCurso = sql.exec("SELECT id FROM pedidos WHERE fuente=? AND estado IN ('pendiente','procesando') AND creado > ? ORDER BY creado LIMIT 1", fuente, Date.now() - 30 * 60000).toArray()[0];
+      if (enCurso) { if (p.perfil) sql.exec("INSERT OR IGNORE INTO esperan(pedido,perfil) VALUES(?,?)", enCurso.id, p.perfil); return { id: enCurso.id, estado: "pendiente", unida: true }; }
     }
     const id = crypto.randomUUID();
     sql.exec("INSERT INTO pedidos(id,creado,estado,pedido,perfil,fuente) VALUES(?,?,?,?,?,?)", id, Date.now(), "pendiente", JSON.stringify(p), p.perfil || "", fuente);
@@ -115,6 +127,9 @@ export class Cocina extends DurableObject {
   async alarm() {
     const sql = this.ctx.storage.sql;
     sql.exec("DELETE FROM pedidos WHERE creado < ?", Date.now() - 7 * DIA);
+    sql.exec("DELETE FROM esperan WHERE pedido NOT IN (SELECT id FROM pedidos)");
+    // Solo corre una alarma a la vez: si algo figura "procesando" al empezar, quedó a medias por un reinicio del servidor.
+    sql.exec("UPDATE pedidos SET estado='pendiente' WHERE estado='procesando'");
     const t0 = Date.now();
     for (;;) {
       const f = sql.exec("SELECT id,pedido,perfil,fuente FROM pedidos WHERE estado='pendiente' ORDER BY creado LIMIT 1").toArray()[0];
@@ -129,7 +144,7 @@ export class Cocina extends DurableObject {
           const fu = pin.yt ? "yt:" + pin.yt : "pin:" + pin.id;
           const ya = sql.exec("SELECT id,datos FROM recetas WHERE fuente=? OR fuente=? LIMIT 1", fu, "pin:" + pin.id).toArray()[0];
           if (ya) {
-            if (f.perfil) sql.exec("INSERT OR IGNORE INTO guardadas(perfil,receta,t) VALUES(?,?,?)", f.perfil, ya.id, Date.now());
+            for (const pf of [f.perfil, ...sql.exec("SELECT perfil FROM esperan WHERE pedido=?", f.id).toArray().map((e) => e.perfil)]) if (pf) sql.exec("INSERT OR IGNORE INTO guardadas(perfil,receta,t) VALUES(?,?,?)", pf, ya.id, Date.now());
             sql.exec("UPDATE pedidos SET estado='lista', salida=?, modelo='biblioteca', fin=?, pedido='', receta=? WHERE id=?", ya.datos, Date.now(), ya.id, f.id);
             continue;
           }
@@ -143,6 +158,7 @@ export class Cocina extends DurableObject {
         if (sr !== null) throw new Error("Eso no parece una receta" + (sr ? ": " + sr.replace(/\.$/, "") + "." : ".") + " No se cargó nada.");
         const pd = JSON.parse(f.pedido), rid = this.archivar(r.texto, f.perfil || "", f.fuente || "", extra.url || (pd.yt ? "https://www.youtube.com/watch?v=" + pd.yt : pd.url || ""), extra);
         if (rid && (extra.foto || extra.pin)) r.texto = sql.exec("SELECT datos FROM recetas WHERE id=?", rid).one().datos;
+        if (rid) for (const e of sql.exec("SELECT perfil FROM esperan WHERE pedido=?", f.id).toArray()) sql.exec("INSERT OR IGNORE INTO guardadas(perfil,receta,t) VALUES(?,?,?)", e.perfil, rid, Date.now());
         if (!rid) throw new Error("Gemini respondió, pero no devolvió una receta que se pueda leer. Probá de nuevo.");
         sql.exec("UPDATE pedidos SET estado='lista', salida=?, modelo=?, fin=?, pedido='', receta=? WHERE id=?", r.texto, r.modelo, Date.now(), rid, f.id);
       } catch (e) {
@@ -157,7 +173,9 @@ export class Cocina extends DurableObject {
     if (a < 0 || b <= a) return "";
     let o; try { o = JSON.parse(texto.slice(a, b + 1)); } catch (_) { return ""; }
     if (!o || !Array.isArray(o.partes)) return "";
-    const id = crypto.randomUUID(), sql = this.ctx.storage.sql, foto = (extra && extra.foto) || "";
+    const sql = this.ctx.storage.sql, foto = (extra && extra.foto) || "";
+    if (fuente) { const ya = sql.exec("SELECT id FROM recetas WHERE fuente=? LIMIT 1", fuente).toArray()[0]; if (ya) { if (perfil) sql.exec("INSERT OR IGNORE INTO guardadas(perfil,receta,t) VALUES(?,?,?)", perfil, ya.id, Date.now()); return ya.id; } }
+    const id = crypto.randomUUID();
     if (foto) o.foto = foto;
     if (extra && extra.pin) o.pin = extra.pin;
     sql.exec("INSERT INTO recetas(id,creado,autor,fuente,nombre,descr,url,datos,foto) VALUES(?,?,?,?,?,?,?,?,?)", id, Date.now(), perfil, fuente, String(o.nombre || "Receta").slice(0, 200), String(o.descripcion || "").slice(0, 400), url, foto || (extra && extra.pin) ? JSON.stringify(o) : texto.slice(a, b + 1), foto);
@@ -196,6 +214,14 @@ export class Cocina extends DurableObject {
     if (quitar) { sql.exec("DELETE FROM guardadas WHERE perfil=? AND receta=?", perfil, receta); return { ok: true }; }
     if (!sql.exec("SELECT id FROM recetas WHERE id=?", receta).toArray()[0]) return { error: "Esa receta ya no está en la biblioteca." };
     sql.exec("INSERT OR IGNORE INTO guardadas(perfil,receta,t) VALUES(?,?,?)", perfil, receta, Date.now());
+    return { ok: true };
+  }
+
+  borrar(id, perfil) {
+    const sql = this.ctx.storage.sql, r = sql.exec("SELECT autor FROM recetas WHERE id=?", id).toArray()[0];
+    if (!r) return { ok: true };
+    if (!perfil || r.autor !== perfil) return { error: "Solo la puede borrar de la biblioteca quien la subió." };
+    sql.exec("DELETE FROM guardadas WHERE receta=?", id); sql.exec("DELETE FROM recetas WHERE id=?", id);
     return { ok: true };
   }
 
