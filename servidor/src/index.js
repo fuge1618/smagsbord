@@ -77,13 +77,15 @@ export class Cocina extends DurableObject {
     q.exec("CREATE TABLE IF NOT EXISTS perfiles(id TEXT PRIMARY KEY, nombre TEXT, mail TEXT, creado INTEGER)");
     q.exec("CREATE TABLE IF NOT EXISTS guardadas(perfil TEXT, receta TEXT, t INTEGER, PRIMARY KEY(perfil, receta))");
     for (const c of ["perfil TEXT", "fuente TEXT", "receta TEXT"]) { try { q.exec("ALTER TABLE pedidos ADD COLUMN " + c); } catch (_) {} }
+    try { q.exec("ALTER TABLE recetas ADD COLUMN foto TEXT"); } catch (_) {}
   }
 
   async pedir(p) {
     const sql = this.ctx.storage.sql;
     const hoy = sql.exec("SELECT COUNT(*) AS n FROM pedidos WHERE creado > ?", Date.now() - DIA).one().n;
     if (hoy >= 60) return { error: "Se llegó al máximo de recetas por día." };
-    const fuente = p.yt ? "yt:" + p.yt : p.url ? "url:" + p.url.replace(/[#?].*$/, "").replace(/\/+$/, "").toLowerCase() : "";
+    const pinId = (p.url.match(/pinterest\.[a-z.]+\/pin\/(?:[^/]*--)?(\d+)/i) || [])[1];
+    const fuente = p.yt ? "yt:" + p.yt : pinId ? "pin:" + pinId : p.url ? "url:" + p.url.replace(/[#?].*$/, "").replace(/\/+$/, "").toLowerCase() : "";
     if (fuente) {
       const ya = sql.exec("SELECT id,datos FROM recetas WHERE fuente=? LIMIT 1", fuente).toArray()[0];
       if (ya) { if (p.perfil) sql.exec("INSERT OR IGNORE INTO guardadas(perfil,receta,t) VALUES(?,?,?)", p.perfil, ya.id, Date.now()); return { estado: "lista", receta: ya.id, salida: ya.datos, repetida: true }; }
@@ -120,11 +122,27 @@ export class Cocina extends DurableObject {
       if (Date.now() - t0 > 8 * 60000) { await this.ctx.storage.setAlarm(Date.now() + 1000); break; }
       sql.exec("UPDATE pedidos SET estado='procesando', inicio=? WHERE id=?", Date.now(), f.id);
       try {
-        const r = await this.gemini(JSON.parse(f.pedido));
+        const pd0 = JSON.parse(f.pedido);
+        let extra = {};
+        if (/^https?:\/\/([a-z0-9-]+\.)*(pinterest\.[a-z.]+|pin\.it)\//i.test(pd0.url || "")) {
+          const pin = await this.pinterest(pd0.url);
+          const fu = pin.yt ? "yt:" + pin.yt : "pin:" + pin.id;
+          const ya = sql.exec("SELECT id,datos FROM recetas WHERE fuente=? OR fuente=? LIMIT 1", fu, "pin:" + pin.id).toArray()[0];
+          if (ya) {
+            if (f.perfil) sql.exec("INSERT OR IGNORE INTO guardadas(perfil,receta,t) VALUES(?,?,?)", f.perfil, ya.id, Date.now());
+            sql.exec("UPDATE pedidos SET estado='lista', salida=?, modelo='biblioteca', fin=?, pedido='', receta=? WHERE id=?", ya.datos, Date.now(), ya.id, f.id);
+            continue;
+          }
+          f.fuente = fu; extra = { foto: pin.foto, url: pin.yt ? "https://www.youtube.com/watch?v=" + pin.yt : pin.link || pd0.url, pin: "https://www.pinterest.com/pin/" + pin.id + "/" };
+          pd0.yt = pin.yt; pd0.url = pin.yt ? "" : pin.link; pd0.texto = [pin.texto, pd0.texto].filter(Boolean).join("\n\n");
+          f.pedido = JSON.stringify(pd0);
+        }
+        const r = await this.gemini(pd0);
         // Si la fuente no era una receta, no se guarda nada en la biblioteca y se avisa.
         const sr = r.texto.match(/"sin_receta"\s*:\s*true/) ? (r.texto.match(/"motivo"\s*:\s*"([^"]{0,200})"/) || [])[1] || "" : null;
         if (sr !== null) throw new Error("Eso no parece una receta" + (sr ? ": " + sr.replace(/\.$/, "") + "." : ".") + " No se cargó nada.");
-        const pd = JSON.parse(f.pedido), rid = this.archivar(r.texto, f.perfil || "", f.fuente || "", pd.yt ? "https://www.youtube.com/watch?v=" + pd.yt : pd.url || "");
+        const pd = JSON.parse(f.pedido), rid = this.archivar(r.texto, f.perfil || "", f.fuente || "", extra.url || (pd.yt ? "https://www.youtube.com/watch?v=" + pd.yt : pd.url || ""), extra);
+        if (rid && (extra.foto || extra.pin)) r.texto = sql.exec("SELECT datos FROM recetas WHERE id=?", rid).one().datos;
         if (!rid) throw new Error("Gemini respondió, pero no devolvió una receta que se pueda leer. Probá de nuevo.");
         sql.exec("UPDATE pedidos SET estado='lista', salida=?, modelo=?, fin=?, pedido='', receta=? WHERE id=?", r.texto, r.modelo, Date.now(), rid, f.id);
       } catch (e) {
@@ -134,13 +152,15 @@ export class Cocina extends DurableObject {
   }
 
   // Guarda la receta en la biblioteca común y la suma al recetario de quien la pidió. Devuelve su id, o "" si lo que vino no es una receta.
-  archivar(texto, perfil, fuente, url) {
+  archivar(texto, perfil, fuente, url, extra) {
     const a = texto.indexOf("{"), b = texto.lastIndexOf("}");
     if (a < 0 || b <= a) return "";
     let o; try { o = JSON.parse(texto.slice(a, b + 1)); } catch (_) { return ""; }
     if (!o || !Array.isArray(o.partes)) return "";
-    const id = crypto.randomUUID(), sql = this.ctx.storage.sql;
-    sql.exec("INSERT INTO recetas(id,creado,autor,fuente,nombre,descr,url,datos) VALUES(?,?,?,?,?,?,?,?)", id, Date.now(), perfil, fuente, String(o.nombre || "Receta").slice(0, 200), String(o.descripcion || "").slice(0, 400), url, texto.slice(a, b + 1));
+    const id = crypto.randomUUID(), sql = this.ctx.storage.sql, foto = (extra && extra.foto) || "";
+    if (foto) o.foto = foto;
+    if (extra && extra.pin) o.pin = extra.pin;
+    sql.exec("INSERT INTO recetas(id,creado,autor,fuente,nombre,descr,url,datos,foto) VALUES(?,?,?,?,?,?,?,?,?)", id, Date.now(), perfil, fuente, String(o.nombre || "Receta").slice(0, 200), String(o.descripcion || "").slice(0, 400), url, foto || (extra && extra.pin) ? JSON.stringify(o) : texto.slice(a, b + 1), foto);
     if (perfil) sql.exec("INSERT OR IGNORE INTO guardadas(perfil,receta,t) VALUES(?,?,?)", perfil, id, Date.now());
     return id;
   }
@@ -161,7 +181,7 @@ export class Cocina extends DurableObject {
   }
 
   biblioteca(perfil) {
-    const rs = this.ctx.storage.sql.exec("SELECT r.id,r.creado,r.nombre,r.descr,r.url,r.autor,p.nombre AS autorNombre,(SELECT COUNT(*) FROM guardadas g WHERE g.receta=r.id AND g.perfil=?) AS mia FROM recetas r LEFT JOIN perfiles p ON p.id=r.autor ORDER BY r.creado DESC LIMIT 500", perfil).toArray();
+    const rs = this.ctx.storage.sql.exec("SELECT r.id,r.creado,r.nombre,r.descr,r.url,r.foto,r.autor,p.nombre AS autorNombre,(SELECT COUNT(*) FROM guardadas g WHERE g.receta=r.id AND g.perfil=?) AS mia FROM recetas r LEFT JOIN perfiles p ON p.id=r.autor ORDER BY r.creado DESC LIMIT 500", perfil).toArray();
     return { recetas: rs.map((r) => ({ ...r, mia: !!r.mia })) };
   }
 
@@ -182,6 +202,51 @@ export class Cocina extends DurableObject {
   receta(id) {
     const r = this.ctx.storage.sql.exec("SELECT r.id,r.creado,r.nombre,r.url,r.autor,p.nombre AS autorNombre,r.datos FROM recetas r LEFT JOIN perfiles p ON p.id=r.autor WHERE r.id=?", id).toArray()[0];
     return r || null;
+  }
+
+  // Pinterest: de un pin salen el enlace a la receta original, el texto, los ingredientes que Pinterest ya reconoció y la foto.
+  async pinterest(url) {
+    const nav = { "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36", "Accept-Language": "es-AR,es;q=0.9" };
+    let id = (url.match(/\/pin\/(?:[^/]*--)?(\d+)/) || [])[1];
+    if (!id) {
+      // Enlace corto (pin.it): se sigue la redirección sin descargar la página.
+      let u = url;
+      for (let i = 0; i < 5 && !id; i++) {
+        const r = await fetch(u, { redirect: "manual", headers: nav, signal: AbortSignal.timeout(15000) });
+        const loc = r.headers.get("location"); try { await r.body?.cancel(); } catch (_) {}
+        if (!loc) break;
+        u = new URL(loc, u).toString(); id = (u.match(/\/pin\/(?:[^/]*--)?(\d+)/) || [])[1];
+      }
+    }
+    if (!id) throw new Error("No pude reconocer ese enlace de Pinterest. Abrí el pin, tocá Compartir y copiá el enlace desde ahí.");
+    const base = this.env.PIN_BASE || "https://widgets.pinterest.com/v3/pidgets/pins/info/";
+    let j;
+    try {
+      const r = await fetch(base + "?pin_ids=" + id, { headers: nav, signal: AbortSignal.timeout(20000) });
+      j = await r.json();
+    } catch (_) { throw new Error("Pinterest no respondió. Probá de nuevo en un rato."); }
+    const p = j && Array.isArray(j.data) && j.data[0];
+    if (!p || !p.id) throw new Error("Pinterest no me dejó leer ese pin. Puede ser privado o estar borrado.");
+    const dec = (t) => String(t || "").replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(+n)).replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16))).replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&nbsp;/g, " ").trim();
+    const rm = p.rich_metadata || {}, rc = rm.recipe || null, L = [];
+    const titulo = dec((rc && rc.name) || rm.title || p.title || "");
+    if (titulo) L.push("Título del pin: " + titulo);
+    const desc = dec(p.description || rm.description || "");
+    if (desc) L.push("Descripción del pin: " + desc.slice(0, 3000));
+    if (rc) {
+      const ings = (rc.categorized_ingredients || []).flatMap((c) => (c.ingredients || []).map((i) => [i.amt, i.unit, dec(i.name)].filter(Boolean).join(" ")));
+      if (ings.length) L.push("Ingredientes según Pinterest (pueden venir mal ordenados; corregilos con la fuente si se puede):\n- " + ings.slice(0, 60).join("\n- "));
+      const pasos = [].concat(rc.instructions || [], rc.steps || []).map((x) => dec(typeof x === "string" ? x : x && (x.text || x.name || x.description))).filter(Boolean);
+      if (pasos.length) L.push("Pasos según Pinterest:\n" + pasos.slice(0, 40).map((x, n) => n + 1 + ". " + x).join("\n"));
+      const t = rc.cook_times || {}, mm = (o) => (o ? (o.h || 0) * 60 + (o.m || 0) : 0);
+      if (mm(t.prep) || mm(t.cook)) L.push("Tiempos: preparación " + mm(t.prep) + " min, cocción " + mm(t.cook) + " min.");
+      if (rc.servings_summary && rc.servings_summary.serves) L.push("Porciones: " + rc.servings_summary.serves);
+    }
+    const link = /^https?:\/\//.test(p.link || "") && !/pinterest\.|pin\.it/.test(p.link) ? p.link : "";
+    const yt = (link.match(/(?:youtu\.be\/|youtube\.com\/(?:watch\?(?:.*&)?v=|shorts\/|embed\/|live\/))([\w-]{11})/) || [])[1] || "";
+    const im = p.images || {}, foto = ((im["564x"] || im["237x"] || im["236x"] || {}).url) || "";
+    if (!link && !rc && desc.length < 80) throw new Error("Ese pin no trae la receta ni un enlace a ella: es solo una imagen" + (p.is_video ? " o un video" : "") + ". Probá con el enlace de la receta original, o subí una captura con «Fotos o video».");
+    return { id: String(p.id), link, yt, foto, texto: L.length ? "Datos tomados del pin de Pinterest:\n" + L.join("\n") : "" };
   }
 
   async gemini(p) {
