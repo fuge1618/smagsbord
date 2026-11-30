@@ -121,7 +121,11 @@ export class Cocina extends DurableObject {
       sql.exec("UPDATE pedidos SET estado='procesando', inicio=? WHERE id=?", Date.now(), f.id);
       try {
         const r = await this.gemini(JSON.parse(f.pedido));
+        // Si la fuente no era una receta, no se guarda nada en la biblioteca y se avisa.
+        const sr = r.texto.match(/"sin_receta"\s*:\s*true/) ? (r.texto.match(/"motivo"\s*:\s*"([^"]{0,200})"/) || [])[1] || "" : null;
+        if (sr !== null) throw new Error("Eso no parece una receta" + (sr ? ": " + sr.replace(/\.$/, "") + "." : ".") + " No se cargó nada.");
         const pd = JSON.parse(f.pedido), rid = this.archivar(r.texto, f.perfil || "", f.fuente || "", pd.yt ? "https://www.youtube.com/watch?v=" + pd.yt : pd.url || "");
+        if (!rid) throw new Error("Gemini respondió, pero no devolvió una receta que se pueda leer. Probá de nuevo.");
         sql.exec("UPDATE pedidos SET estado='lista', salida=?, modelo=?, fin=?, pedido='', receta=? WHERE id=?", r.texto, r.modelo, Date.now(), rid, f.id);
       } catch (e) {
         sql.exec("UPDATE pedidos SET estado='error', error=?, fin=?, pedido='' WHERE id=?", String((e && e.message) || e).slice(0, 500), Date.now(), f.id);
