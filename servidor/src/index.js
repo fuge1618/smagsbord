@@ -11,7 +11,7 @@ const DIA = 864e5;
 const cors = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type,X-Codigo",
+  "Access-Control-Allow-Headers": "Content-Type,X-Codigo,X-Sesion",
   "Access-Control-Max-Age": "86400",
 };
 const json = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...cors } });
@@ -30,26 +30,49 @@ export default {
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
     if (u.pathname === "/" || u.pathname === "/salud") return json({ ok: true, servicio: "smagsbord" });
     if (!env.CODIGO || !env.GEMINI_KEY) return json({ error: "Al servidor le falta configurar el código de la familia o la clave de Gemini." }, 503);
-    if (!igual(req.headers.get("X-Codigo") || "", env.CODIGO)) return json({ error: "El código de la familia no coincide." }, 401);
     const cocina = env.COCINA.get(env.COCINA.idFromName("familia"));
-    if (u.pathname === "/hola" && req.method === "GET") return json({ ok: true });
+    const cuerpo = async () => { try { return await req.json(); } catch (_) { return null; } };
+    // Entrar con un enlace personal: no hace falta ningún código. Devuelve la sesión de este dispositivo.
+    if (u.pathname === "/entrar" && req.method === "POST") {
+      const b = await cuerpo(); if (!b) return json({ error: "Pedido mal formado." }, 400);
+      const r = await cocina.entrar(String(b.inv || ""), String(b.disp || "").slice(0, 80));
+      return json(r, r.error ? 401 : 200);
+    }
+    // Dos formas de estar adentro: la sesión de una persona, o el código del administrador.
+    const admin = igual(req.headers.get("X-Codigo") || "", env.CODIGO);
+    const ses = req.headers.get("X-Sesion") || "";
+    const yo = !admin && ses ? await cocina.quien(ses) : null;
+    if (!admin && !yo) return json({ error: ses ? "Tu acceso ya no está activo. Pedile un enlace nuevo a quien te invitó." : "El código de la familia no coincide." }, 401);
+    if (u.pathname === "/hola" && req.method === "GET") return json({ ok: true, admin, perfil: yo });
+    // Administración de personas: solo con el código.
+    if (u.pathname.startsWith("/personas")) {
+      if (!admin) return json({ error: "Solo el administrador puede ver esto." }, 403);
+      if (u.pathname === "/personas" && req.method === "GET") return json(await cocina.personas());
+      if (u.pathname === "/personas" && req.method === "POST") { const b = await cuerpo(); if (!b) return json({ error: "Pedido mal formado." }, 400); const r = await cocina.persona(String(b.nombre || ""), String(b.mail || "")); return json(r, r.error ? 400 : 200); }
+      const mp = u.pathname.match(/^\/personas\/(anular|activar|enlace)$/);
+      if (mp && req.method === "POST") { const b = await cuerpo(); if (!b) return json({ error: "Pedido mal formado." }, 400); const r = await cocina.gestion(mp[1], String(b.id || "")); return json(r, r.error ? 400 : 200); }
+      return json({ error: "No existe." }, 404);
+    }
+    // Con sesión, el perfil es el de la sesión y no el que diga el pedido.
+    const perfilDe = (v) => (yo ? yo.id : String(v || "").slice(0, 120));
+    if (u.pathname === "/perfiles" && !admin) return json({ error: "Solo el administrador puede ver esto." }, 403);
     if (u.pathname === "/perfiles" && req.method === "GET") return json(await cocina.perfiles());
     if (u.pathname === "/perfiles" && req.method === "POST") {
       let b; try { b = await req.json(); } catch (_) { return json({ error: "Pedido mal formado." }, 400); }
       const r = await cocina.perfil(String(b.nombre || ""), String(b.mail || ""));
       return json(r, r.error ? 400 : 200);
     }
-    if (u.pathname === "/biblioteca" && req.method === "GET") return json(await cocina.biblioteca(u.searchParams.get("perfil") || ""));
-    if (u.pathname === "/mias" && req.method === "GET") return json(await cocina.mias(u.searchParams.get("perfil") || ""));
+    if (u.pathname === "/biblioteca" && req.method === "GET") return json(await cocina.biblioteca(perfilDe(u.searchParams.get("perfil"))));
+    if (u.pathname === "/mias" && req.method === "GET") return json(await cocina.mias(perfilDe(u.searchParams.get("perfil"))));
     if (u.pathname === "/mias" && req.method === "POST") {
       let b; try { b = await req.json(); } catch (_) { return json({ error: "Pedido mal formado." }, 400); }
-      const r = await cocina.guardar(String(b.perfil || ""), String(b.receta || ""), !!b.quitar);
+      const r = await cocina.guardar(perfilDe(b.perfil), String(b.receta || ""), !!b.quitar);
       return json(r, r.error ? 400 : 200);
     }
     const mb = u.pathname.match(/^\/receta\/([\w-]{8,40})\/borrar$/);
     if (mb && req.method === "POST") {
       let b; try { b = await req.json(); } catch (_) { return json({ error: "Pedido mal formado." }, 400); }
-      const r = await cocina.borrar(mb[1], String(b.perfil || ""));
+      const r = await cocina.borrar(mb[1], perfilDe(b.perfil));
       return json(r, r.error ? 403 : 200);
     }
     const mr = u.pathname.match(/^\/receta\/([\w-]{8,40})$/);
@@ -58,7 +81,7 @@ export default {
       if (Number(req.headers.get("content-length") || 0) > 200000) return json({ error: "El pedido es demasiado grande." }, 413);
       let b;
       try { b = await req.json(); } catch (_) { return json({ error: "Pedido mal formado." }, 400); }
-      const p = { prompt: String(b.prompt || ""), yt: String(b.yt || ""), url: String(b.url || ""), texto: String(b.texto || ""), nivel: b.nivel === "pot" ? "pot" : "rap", perfil: String(b.perfil || "").slice(0, 120) };
+      const p = { prompt: String(b.prompt || ""), yt: String(b.yt || ""), url: String(b.url || ""), texto: String(b.texto || ""), nivel: b.nivel === "pot" ? "pot" : "rap", perfil: perfilDe(b.perfil) };
       if (!p.prompt || (!p.yt && !p.url && !p.texto)) return json({ error: "Falta la fuente de la receta." }, 400);
       if (p.yt && !/^[\w-]{11}$/.test(p.yt)) return json({ error: "Ese enlace de YouTube no es válido." }, 400);
       return json(await cocina.pedir(p), 202);
@@ -86,12 +109,17 @@ export class Cocina extends DurableObject {
     try { q.exec("ALTER TABLE recetas ADD COLUMN foto TEXT"); } catch (_) {}
     // Quiénes esperan cada pedido: si dos personas (o la misma, dos veces) mandan lo mismo mientras se arma, comparten un solo pedido.
     q.exec("CREATE TABLE IF NOT EXISTS esperan(pedido TEXT, perfil TEXT, PRIMARY KEY(pedido, perfil))");
+    // Personas: cada perfil puede tener un enlace personal (inv) y estar activo o anulado. Cada dispositivo que entra recibe su sesión.
+    for (const c of ["inv TEXT", "activa INTEGER DEFAULT 1"]) { try { q.exec("ALTER TABLE perfiles ADD COLUMN " + c); } catch (_) {} }
+    q.exec("CREATE TABLE IF NOT EXISTS sesiones(token TEXT PRIMARY KEY, perfil TEXT, creado INTEGER, visto INTEGER, disp TEXT)");
+    q.exec("CREATE TABLE IF NOT EXISTS uso(perfil TEXT, mes TEXT, n INTEGER, PRIMARY KEY(perfil, mes))");
   }
 
   async pedir(p) {
     const sql = this.ctx.storage.sql;
     const hoy = sql.exec("SELECT COUNT(*) AS n FROM pedidos WHERE creado > ?", Date.now() - DIA).one().n;
     if (hoy >= 60) return { error: "Se llegó al máximo de recetas por día." };
+    if (p.perfil && sql.exec("SELECT COUNT(*) AS n FROM pedidos WHERE perfil=? AND creado > ?", p.perfil, Date.now() - DIA).one().n >= 25) return { error: "Llegaste al máximo de recetas por día. Mañana podés seguir." };
     const pinId = (p.url.match(/pinterest\.[a-z.]+\/pin\/(?:[^/]*--)?(\d+)/i) || [])[1];
     const fuente = p.yt ? "yt:" + p.yt : pinId ? "pin:" + pinId : p.url ? "url:" + p.url.replace(/[#?].*$/, "").replace(/\/+$/, "").toLowerCase() : "";
     if (fuente) {
@@ -153,6 +181,7 @@ export class Cocina extends DurableObject {
           f.pedido = JSON.stringify(pd0);
         }
         const r = await this.gemini(pd0);
+        if (f.perfil) sql.exec("INSERT INTO uso(perfil,mes,n) VALUES(?,?,1) ON CONFLICT(perfil,mes) DO UPDATE SET n=n+1", f.perfil, new Date().toISOString().slice(0, 7));
         // Si la fuente no era una receta, no se guarda nada en la biblioteca y se avisa.
         const sr = r.texto.match(/"sin_receta"\s*:\s*true/) ? (r.texto.match(/"motivo"\s*:\s*"([^"]{0,200})"/) || [])[1] || "" : null;
         if (sr !== null) throw new Error("Eso no parece una receta" + (sr ? ": " + sr.replace(/\.$/, "") + "." : ".") + " No se cargó nada.");
@@ -181,6 +210,52 @@ export class Cocina extends DurableObject {
     sql.exec("INSERT INTO recetas(id,creado,autor,fuente,nombre,descr,url,datos,foto) VALUES(?,?,?,?,?,?,?,?,?)", id, Date.now(), perfil, fuente, String(o.nombre || "Receta").slice(0, 200), String(o.descripcion || "").slice(0, 400), url, foto || (extra && extra.pin) ? JSON.stringify(o) : texto.slice(a, b + 1), foto);
     if (perfil) sql.exec("INSERT OR IGNORE INTO guardadas(perfil,receta,t) VALUES(?,?,?)", perfil, id, Date.now());
     return id;
+  }
+
+  llave() { const a = new Uint8Array(24); crypto.getRandomValues(a); return Array.from(a, (x) => x.toString(16).padStart(2, "0")).join(""); }
+
+  quien(token) {
+    if (!/^[0-9a-f]{48}$/.test(token)) return null;
+    const sql = this.ctx.storage.sql;
+    const r = sql.exec("SELECT s.perfil AS id, p.nombre, s.visto FROM sesiones s JOIN perfiles p ON p.id=s.perfil WHERE s.token=? AND COALESCE(p.activa,1)=1", token).toArray()[0];
+    if (!r) return null;
+    if (Date.now() - (r.visto || 0) > 6 * 36e5) sql.exec("UPDATE sesiones SET visto=? WHERE token=?", Date.now(), token);
+    return { id: r.id, nombre: r.nombre };
+  }
+
+  entrar(inv, disp) {
+    if (!/^[0-9a-f]{48}$/.test(inv)) return { error: "Ese enlace no es válido." };
+    const sql = this.ctx.storage.sql;
+    const p = sql.exec("SELECT id,nombre,COALESCE(activa,1) AS activa FROM perfiles WHERE inv=?", inv).toArray()[0];
+    if (!p) return { error: "Ese enlace ya no sirve. Pedile uno nuevo a quien te invitó." };
+    if (!p.activa) return { error: "Tu acceso está anulado." };
+    if (sql.exec("SELECT COUNT(*) AS n FROM sesiones WHERE perfil=?", p.id).one().n >= 12) sql.exec("DELETE FROM sesiones WHERE token IN (SELECT token FROM sesiones WHERE perfil=? ORDER BY visto LIMIT 1)", p.id);
+    const token = this.llave();
+    sql.exec("INSERT INTO sesiones(token,perfil,creado,visto,disp) VALUES(?,?,?,?,?)", token, p.id, Date.now(), Date.now(), disp);
+    return { token, perfil: { id: p.id, nombre: p.nombre } };
+  }
+
+  personas() {
+    const sql = this.ctx.storage.sql, mes = new Date().toISOString().slice(0, 7);
+    const rs = sql.exec("SELECT p.id,p.nombre,p.mail,p.creado,COALESCE(p.activa,1) AS activa,p.inv,(SELECT COUNT(*) FROM recetas r WHERE r.autor=p.id) AS subidas,(SELECT COUNT(*) FROM guardadas g WHERE g.perfil=p.id) AS guardadas,(SELECT COALESCE(SUM(n),0) FROM uso u WHERE u.perfil=p.id) AS usoTotal,(SELECT COALESCE(SUM(n),0) FROM uso u WHERE u.perfil=p.id AND u.mes=?) AS usoMes,(SELECT COUNT(*) FROM sesiones s WHERE s.perfil=p.id) AS dispositivos,(SELECT MAX(visto) FROM sesiones s WHERE s.perfil=p.id) AS visto FROM perfiles p ORDER BY p.creado", mes).toArray();
+    return { personas: rs.map((r) => ({ ...r, activa: !!r.activa, inv: r.inv || "" })), mes };
+  }
+
+  persona(nombre, mail) {
+    const r = this.perfil(nombre, mail); if (r.error) return r;
+    const sql = this.ctx.storage.sql;
+    if (!sql.exec("SELECT inv FROM perfiles WHERE id=?", r.id).one().inv) sql.exec("UPDATE perfiles SET inv=? WHERE id=?", this.llave(), r.id);
+    return { ...r, inv: sql.exec("SELECT inv FROM perfiles WHERE id=?", r.id).one().inv };
+  }
+
+  gestion(que, id) {
+    const sql = this.ctx.storage.sql;
+    if (!sql.exec("SELECT id FROM perfiles WHERE id=?", id).toArray()[0]) return { error: "No encuentro a esa persona." };
+    if (que === "anular") { sql.exec("UPDATE perfiles SET activa=0 WHERE id=?", id); sql.exec("DELETE FROM sesiones WHERE perfil=?", id); return { ok: true }; }
+    if (que === "activar") { sql.exec("UPDATE perfiles SET activa=1 WHERE id=?", id); return { ok: true }; }
+    // Enlace nuevo: el anterior deja de servir y se cierran los dispositivos que habían entrado con él.
+    const inv = this.llave(); sql.exec("UPDATE perfiles SET inv=?, activa=1 WHERE id=?", inv, id); sql.exec("DELETE FROM sesiones WHERE perfil=?", id);
+    return { ok: true, inv };
   }
 
   perfiles() { return { perfiles: this.ctx.storage.sql.exec("SELECT id,nombre FROM perfiles ORDER BY creado").toArray() }; }
