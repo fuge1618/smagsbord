@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="es-AR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Instalar Smagsbord</title>
+<meta name="theme-color" content="#E9E1D4">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icono-192.png">
+<link rel="apple-touch-icon" href="icono-192.png">
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%}
+body{background:#F5F0E8;color:#1D1D1B;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased;display:flex;justify-content:center;padding:max(32px,env(safe-area-inset-top)) 20px max(28px,env(safe-area-inset-bottom))}
+main{width:100%;max-width:420px;display:flex;flex-direction:column;gap:22px;min-height:calc(100vh - 80px)}
+.marca{display:flex;flex-direction:column;align-items:center;gap:14px;text-align:center;padding-top:6vh}
+.marca img{width:96px;height:96px;border-radius:24px;box-shadow:0 8px 24px rgba(29,29,27,.14)}
+h1{margin:0;font-size:32px;line-height:38px;font-weight:600;letter-spacing:-.01em}
+.sub{margin:0;font-size:16px;line-height:24px;color:#605A54}
+.hola{margin:0;padding:14px 16px;border-radius:12px;background:#E9E1D3;font-size:15px;line-height:22px;text-align:center}
+.hola b{font-weight:600}
+.btn{appearance:none;border:0;width:100%;min-height:60px;border-radius:30px;background:#FF8000;color:#1D1D1B;font:inherit;font-size:18px;font-weight:600;display:flex;align-items:center;justify-content:center;gap:10px;cursor:pointer;text-decoration:none;padding:0 20px}
+.btn:disabled{background:#E9E1D3;color:#605A54;cursor:default}
+.btn.sec{background:transparent;border:1px solid #1D1D1B;min-height:52px;font-size:16px}
+.caja{border:1px solid #CFC4B3;background:#FBF8F2;border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:12px}
+.caja h2{margin:0;font-size:17px;font-weight:600}
+ol{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:10px;counter-reset:p}
+ol li{counter-increment:p;display:flex;gap:12px;font-size:15px;line-height:22px}
+ol li::before{content:counter(p);flex:none;width:26px;height:26px;border-radius:13px;background:#1D1D1B;color:#F5F0E8;font-size:13px;font-weight:600;display:flex;align-items:center;justify-content:center}
+.ok{display:flex;flex-direction:column;align-items:center;gap:10px;text-align:center;padding:18px 16px;border-radius:12px;background:#E9E1D3}
+.ok svg{width:40px;height:40px}
+.ok b{font-size:18px;font-weight:600}
+.ok span{font-size:15px;line-height:22px;color:#605A54}
+.nota{margin:0;font-size:14px;line-height:20px;color:#605A54;text-align:center}
+.err{margin:0;padding:12px 14px;border-radius:12px;border:1px solid #1D1D1B;font-size:14px;line-height:20px}
+footer{margin-top:auto;text-align:center;font-size:13px;color:#605A54;padding-top:12px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+  <div class="marca">
+    <img src="icono-192.png" alt="">
+    <h1>Smagsbord</h1>
+    <p class="sub">Tus recetas, paso a paso, en la cocina.</p>
+  </div>
+
+  <p class="hola" id="hola" hidden></p>
+  <p class="err" id="err" role="alert" hidden></p>
+
+  <button class="btn" id="instalar" disabled>
+    <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
+    <span id="instxt">Preparando…</span>
+  </button>
+
+  <a class="btn sec" id="chrome" hidden>Abrir en Chrome</a>
+
+  <div class="ok" id="listo" hidden>
+    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="#1D1D1B" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m8 12.5 3 3 5-6"/></svg>
+    <b id="listot">Ya está instalada</b>
+    <span id="listod">Cerrá esta página y abrila desde el ícono de Smagsbord, en tu pantalla de inicio.</span>
+  </div>
+
+  <div class="caja" id="manual" hidden>
+    <h2 id="manualt">Instalala a mano</h2>
+    <ol id="pasos"></ol>
+  </div>
+
+  <p class="nota" id="nota">Se instala como una app más. No ocupa casi espacio y no pasa por la tienda.</p>
+
+  <footer><span id="ver"></span>by fuge1618</footer>
+</main>
+<script>
+(function(){
+  var $=function(id){return document.getElementById(id)};
+  var ua=navigator.userAgent||"";
+  var esIOS=/iPad|iPhone|iPod/.test(ua)||(navigator.platform==="MacIntel"&&navigator.maxTouchPoints>1);
+  var esAndroid=/Android/i.test(ua);
+  var enApp=/; wv\)|FBAN|FBAV|Instagram|WhatsApp|Line\/|MicroMessenger/i.test(ua);
+  var esSamsung=/SamsungBrowser/i.test(ua), esFirefox=/Firefox|FxiOS/i.test(ua);
+  var safariIOS=esIOS&&!/CriOS|FxiOS|EdgiOS|OPiOS/i.test(ua);
+  var pedido=null, instalada=false;
+
+  function ver(el,si){el.hidden=!si}
+  function pasos(titulo,lista){$("manualt").textContent=titulo;$("pasos").innerHTML=lista.map(function(t){return "<li><span>"+t+"</span></li>"}).join("");ver($("manual"),true)}
+  function listo(t,d){instalada=true;ver($("instalar"),false);ver($("manual"),false);ver($("nota"),false);ver($("chrome"),false);if(t)$("listot").textContent=t;if(d)$("listod").textContent=d;ver($("listo"),true)}
+  function error(t){$("err").textContent=t;ver($("err"),true)}
+
+  // Abierta desde el ícono ya instalado: no hay nada que instalar, va directo a la app.
+  if((window.matchMedia&&matchMedia("(display-mode: standalone)").matches)||navigator.standalone){location.replace("./"+location.hash);return}
+
+  // Guardar la app en el dispositivo, para que abra aunque no haya conexión.
+  if("serviceWorker" in navigator)navigator.serviceWorker.register("sw.js").catch(function(){});
+
+  // Versión publicada, para saber qué se está instalando.
+  fetch("./index.html",{cache:"no-store"}).then(function(r){return r.text()}).then(function(t){var m=t.match(/Versión \d\d\/\d\d \d\d:\d\d/);if(m)$("ver").textContent=m[0]+" · "}).catch(function(){});
+
+  // Enlace personal: deja la cuenta lista en este dispositivo, así la app abre ya adentro.
+  (function(){
+    var m=location.hash.match(/^#entrar=([\w+\/=-]+)/); if(!m)return;
+    var o=null; try{o=JSON.parse(decodeURIComponent(escape(atob(m[1]))))}catch(_){}
+    if(!o||!/^https?:\/\//.test(o.s||"")||!o.i)return;
+    var d={}; try{d=JSON.parse(localStorage.getItem("smagsbord1")||"{}")||{}}catch(_){d={}}
+    if(d.tok||d.cod)return; // este dispositivo ya tiene una cuenta: el enlace lo resuelve la app al abrirse
+    var srv=String(o.s).replace(/\/+$/,"");
+    fetch(srv+"/entrar",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({inv:String(o.i),disp:(innerWidth>=900?"Tablet o computadora":"Teléfono")})})
+      .then(function(r){return r.json().then(function(j){return {ok:r.ok,j:j}})})
+      .then(function(x){
+        if(!x.ok||!x.j.token){error(x.j.error||"Ese enlace no funcionó. Pedí uno nuevo.");return}
+        d.srv=srv;d.tok=x.j.token;d.perfil=x.j.perfil;
+        try{localStorage.setItem("smagsbord1",JSON.stringify(d));history.replaceState(null,"",location.pathname)}catch(_){error("Este navegador no deja guardar tu cuenta. Probá abrir el enlace en Chrome.");return}
+        $("hola").innerHTML="Hola, <b></b>. Tu cuenta ya quedó lista en este dispositivo.";$("hola").querySelector("b").textContent=x.j.perfil.nombre;ver($("hola"),true);
+      })
+      .catch(function(){error("No pude conectarme para dejar lista tu cuenta. Revisá la conexión y volvé a tocar el enlace.")});
+  })();
+
+  // Dentro de WhatsApp, Instagram y similares no se puede instalar: hay que pasar al navegador.
+  if(enApp){
+    ver($("instalar"),false);
+    if(esAndroid){var c=$("chrome");c.href="intent://"+location.host+location.pathname+location.search+location.hash+"#Intent;scheme=https;package=com.android.chrome;end";ver(c,true);pasos("Abrila en Chrome",["Tocá <b>Abrir en Chrome</b>.","Si no pasa nada, tocá los tres puntos de arriba y elegí <b>Abrir en el navegador</b>."])}
+    else pasos("Abrila en Safari",["Tocá los tres puntos o el ícono de compartir.","Elegí <b>Abrir en Safari</b>."]);
+    return;
+  }
+
+  if(esIOS){
+    ver($("instalar"),false);
+    if(safariIOS)pasos("En iPhone se instala así",["Tocá el botón <b>Compartir</b>, el cuadrado con la flecha hacia arriba.","Elegí <b>Agregar a inicio</b>.","Tocá <b>Agregar</b>."]);
+    else pasos("Abrila en Safari",["En iPhone solo se puede instalar desde Safari.","Copiá esta dirección y abrila ahí."]);
+    return;
+  }
+
+  window.addEventListener("beforeinstallprompt",function(e){
+    e.preventDefault();pedido=e;
+    $("instalar").disabled=false;$("instxt").textContent="Instalar Smagsbord";ver($("manual"),false);
+  });
+  window.addEventListener("appinstalled",function(){listo()});
+
+  $("instalar").addEventListener("click",function(){
+    if(!pedido)return;
+    var p=pedido;pedido=null;$("instalar").disabled=true;$("instxt").textContent="Esperando tu confirmación…";
+    p.prompt();
+    p.userChoice.then(function(r){
+      if(r&&r.outcome==="accepted"){$("instxt").textContent="Instalando…";setTimeout(function(){if(!instalada)listo("Se está instalando","En unos segundos aparece el ícono de Smagsbord en tu pantalla de inicio. Abrila desde ahí.")},9000)}
+      else{$("instxt").textContent="Instalar Smagsbord";manual("Si preferís, instalala a mano")}
+    }).catch(function(){manual("Instalala a mano")});
+  });
+
+  function manual(t){
+    if(instalada)return;
+    if(esSamsung)pasos(t,["Tocá las tres rayas de abajo a la derecha.","Elegí <b>Agregar página a</b>.","Elegí <b>Pantalla de inicio</b>."]);
+    else if(esFirefox)pasos(t,["Tocá los tres puntos.","Elegí <b>Instalar</b> o <b>Agregar a la pantalla de inicio</b>."]);
+    else pasos(t,["Tocá los tres puntos de arriba a la derecha.","Elegí <b>Instalar app</b> o <b>Agregar a pantalla principal</b>.","Tocá <b>Instalar</b>."]);
+  }
+
+  // Si el navegador no ofrece instalar con un botón (o ya está instalada), se muestra el camino a mano.
+  setTimeout(function(){
+    if(pedido||instalada)return;
+    $("instxt").textContent="Instalar Smagsbord";
+    manual("Si el botón no se activa");
+    $("nota").textContent="Si ya la instalaste, buscá el ícono de Smagsbord en tu pantalla de inicio.";
+  },3500);
+})();
+</script>
+</body>
+</html>
