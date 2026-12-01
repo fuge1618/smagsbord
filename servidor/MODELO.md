@@ -50,10 +50,18 @@ Rutas nuevas (todas con sesión o código, igual que las anteriores):
 
 Convivencia: la app anterior sigue usando las rutas viejas. Lo que carga con ellas aparece solo como copia en el modelo nuevo la próxima vez que se pide `/v2/estado`. La app anterior no ve los platos nuevos.
 
+## Estado (30/11/2026)
+
+Hecho en la app: estructura nueva (Inicio y Biblioteca, + chico, engranaje, inicial, Ajustes por categorías); recetas, listas, Favoritos y platos sincronizados con `/v2/estado` y `/v2/cambios` (lo hecho sin conexión se sube al volver); cargar por `/v2/recetas` con "Publicar" prendido por defecto; biblioteca general por `/v2/biblioteca` con Guardar; hoja "Guardar en…"; listas como pestañas en Inicio; la app abre sin conexión (`sw.js`); página `instalar.html`.
+
+Cómo sincroniza la app: no anota cada cambio, compara. `v2hash()` saca una foto de listas, platos y favoritos en el idioma de la nube y `v2ops()` la compara con la última foto subida (`DB.sn`). Las recetas locales (`DB.imp`) llevan `sid` = id de su copia. Un plato local guarda partes; a la nube va como `recetas` + `sel` (qué parte de cada receta).
+
 ## Pendiente
 
-- App: copia local, uso sin conexión y sincronización con `/v2/estado` y `/v2/cambios`.
-- Foto → receta por el servidor (cámara e imagen compartida).
-- Interfaz nueva.
+- Aviso de "actualizada", editar una receta (remix), publicar o despublicar después de cargada: el servidor ya lo hace, falta la pantalla.
+- Fotos guardadas en el dispositivo para usarlas sin conexión (hoy solo quedan las que ya se vieron).
+- Pantalla nueva de Agregar (etapa 3) y foto → receta por el servidor (cámara e imagen compartida).
+- Ficha de la receta según la propuesta; quitar lo viejo que quedó ("Más opciones").
+- Pulir la interfaz.
 - Investigar Instagram y TikTok (hoy no funcionan).
 - Probar Pinterest con pines reales.
