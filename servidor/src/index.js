@@ -91,6 +91,27 @@ export default {
       const r = await cocina.ver(m[1]);
       return r ? json(r) : json({ error: "No encuentro ese pedido." }, 404);
     }
+    // ---------- Modelo nuevo (v2). Ver MODELO.md: cada persona tiene sus copias, sus listas y sus platos. ----------
+    if (u.pathname.startsWith("/v2/")) {
+      const ruta = u.pathname.slice(3), GET = req.method === "GET", POST = req.method === "POST";
+      let b = null;
+      if (POST) { if (Number(req.headers.get("content-length") || 0) > 900000) return json({ error: "El pedido es demasiado grande." }, 413); b = await cuerpo(); if (!b) return json({ error: "Pedido mal formado." }, 400); }
+      const pf = perfilDe(b ? b.perfil : u.searchParams.get("perfil"));
+      if (!pf) return json({ error: "Falta saber quién sos." }, 400);
+      if (ruta === "/estado" && GET) return json(await cocina.estado(pf, Number(u.searchParams.get("desde")) || 0));
+      if (ruta === "/cambios" && POST) return json(await cocina.cambios(pf, Array.isArray(b.ops) ? b.ops.slice(0, 200) : []));
+      if (ruta === "/biblioteca" && GET) return json(await cocina.biblioteca2(pf, (u.searchParams.get("q") || "").slice(0, 80)));
+      const m2 = ruta.match(/^\/receta\/([\w-]{8,40})$/);
+      if (m2 && GET) { const r = await cocina.publicada(m2[1]); return r ? json(r) : json({ error: "Esa receta ya no está en la biblioteca." }, 404); }
+      if (ruta === "/recetas" && POST) {
+        const p = { v: 2, publicar: b.publicar !== false, prompt: String(b.prompt || ""), yt: String(b.yt || ""), url: String(b.url || ""), texto: String(b.texto || ""), nivel: b.nivel === "pot" ? "pot" : "rap", perfil: pf };
+        if (!p.prompt || (!p.yt && !p.url && !p.texto)) return json({ error: "Falta la fuente de la receta." }, 400);
+        if (p.yt && !/^[\w-]{11}$/.test(p.yt)) return json({ error: "Ese enlace de YouTube no es válido." }, 400);
+        return json(await cocina.pedir(p), 202);
+      }
+      const m3 = ruta.match(/^\/recetas\/([\w-]{8,40})$/);
+      if (m3 && GET) { const r = await cocina.ver2(m3[1], pf); return r ? json(r) : json({ error: "No encuentro ese pedido." }, 404); }
+    }
     return json({ error: "No existe." }, 404);
   },
 };
@@ -113,6 +134,17 @@ export class Cocina extends DurableObject {
     for (const c of ["inv TEXT", "activa INTEGER DEFAULT 1"]) { try { q.exec("ALTER TABLE perfiles ADD COLUMN " + c); } catch (_) {} }
     q.exec("CREATE TABLE IF NOT EXISTS sesiones(token TEXT PRIMARY KEY, perfil TEXT, creado INTEGER, visto INTEGER, disp TEXT)");
     q.exec("CREATE TABLE IF NOT EXISTS uso(perfil TEXT, mes TEXT, n INTEGER, PRIMARY KEY(perfil, mes))");
+    // ---- Modelo nuevo (v2), ver MODELO.md ----
+    // copias: lo que cada persona tiene. Guardar una receta es copiarla: la copia no cambia aunque el original cambie o se borre.
+    q.exec("CREATE TABLE IF NOT EXISTS copias(id TEXT PRIMARY KEY, perfil TEXT, tipo TEXT, nombre TEXT, datos TEXT, foto TEXT, url TEXT, fuente TEXT, origen TEXT DEFAULT '', origen_v INTEGER DEFAULT 0, publicada TEXT DEFAULT '', modificada INTEGER DEFAULT 0, fav INTEGER DEFAULT 0, creado INTEGER, rev INTEGER, borrada INTEGER DEFAULT 0)");
+    q.exec("CREATE INDEX IF NOT EXISTS copias_perfil ON copias(perfil, rev)");
+    q.exec("CREATE TABLE IF NOT EXISTS listas(id TEXT PRIMARY KEY, perfil TEXT, nombre TEXT, orden INTEGER DEFAULT 0, items TEXT, creado INTEGER, rev INTEGER, borrada INTEGER DEFAULT 0)");
+    // lecturas: lo que Gemini leyó de cada enlace. No es de nadie: sirve para no volver a procesar el mismo enlace.
+    q.exec("CREATE TABLE IF NOT EXISTS lecturas(fuente TEXT PRIMARY KEY, creado INTEGER, salida TEXT, url TEXT)");
+    q.exec("CREATE TABLE IF NOT EXISTS cuenta(k TEXT PRIMARY KEY, v INTEGER)");
+    // recetas pasa a ser "lo publicado en la biblioteca general": tiene versión, tipo (receta o plato) y puede ser un remix de otra.
+    for (const c of ["version INTEGER DEFAULT 1", "editado INTEGER", "tipo TEXT DEFAULT 'receta'", "remix_de TEXT DEFAULT ''", "clave TEXT"]) { try { q.exec("ALTER TABLE recetas ADD COLUMN " + c); } catch (_) {} }
+    try { q.exec("ALTER TABLE pedidos ADD COLUMN v INTEGER DEFAULT 1"); } catch (_) {}
   }
 
   async pedir(p) {
@@ -122,12 +154,25 @@ export class Cocina extends DurableObject {
     if (p.perfil && sql.exec("SELECT COUNT(*) AS n FROM pedidos WHERE perfil=? AND creado > ?", p.perfil, Date.now() - DIA).one().n >= 25) return { error: "Llegaste al máximo de recetas por día. Mañana podés seguir." };
     const pinId = (p.url.match(/pinterest\.[a-z.]+\/pin\/(?:[^/]*--)?(\d+)/i) || [])[1];
     const fuente = p.yt ? "yt:" + p.yt : pinId ? "pin:" + pinId : p.url ? "url:" + p.url.replace(/[#?].*$/, "").replace(/\/+$/, "").toLowerCase() : "";
+    if (p.v === 2) {
+      // Si alguien ya mandó este enlace, no se procesa de nuevo: cada uno recibe su propia copia de la misma lectura.
+      const l = fuente ? this.lectura(fuente) : null;
+      if (l) return { estado: "lista", copias: this.entregar(l, p.perfil, p.publicar), repetida: true };
+      const enCurso = fuente ? sql.exec("SELECT id FROM pedidos WHERE fuente=? AND v=2 AND estado IN ('pendiente','procesando') AND creado > ? ORDER BY creado LIMIT 1", fuente, Date.now() - 30 * 60000).toArray()[0] : null;
+      if (enCurso) { sql.exec("INSERT OR IGNORE INTO esperan(pedido,perfil) VALUES(?,?)", enCurso.id, p.perfil); return { id: enCurso.id, estado: "pendiente", unida: true }; }
+      const id = crypto.randomUUID();
+      sql.exec("INSERT INTO pedidos(id,creado,estado,pedido,perfil,fuente,v) VALUES(?,?,?,?,?,?,2)", id, Date.now(), "pendiente", JSON.stringify(p), p.perfil, fuente);
+      if ((await this.ctx.storage.getAlarm()) == null) await this.ctx.storage.setAlarm(Date.now());
+      return { id, estado: "pendiente" };
+    }
     if (fuente) {
       const ya = sql.exec("SELECT id,datos FROM recetas WHERE fuente=? LIMIT 1", fuente).toArray()[0];
       if (ya) { if (p.perfil) sql.exec("INSERT OR IGNORE INTO guardadas(perfil,receta,t) VALUES(?,?,?)", p.perfil, ya.id, Date.now()); return { estado: "lista", receta: ya.id, salida: ya.datos, repetida: true }; }
+      const l = sql.exec("SELECT salida,url FROM lecturas WHERE fuente=?", fuente).toArray()[0];
+      if (l) { const rid = this.archivar(l.salida, p.perfil || "", fuente, l.url || "", {}); if (rid) return { estado: "lista", receta: rid, salida: l.salida, repetida: true }; }
     }
     if (fuente) {
-      const enCurso = sql.exec("SELECT id FROM pedidos WHERE fuente=? AND estado IN ('pendiente','procesando') AND creado > ? ORDER BY creado LIMIT 1", fuente, Date.now() - 30 * 60000).toArray()[0];
+      const enCurso = sql.exec("SELECT id FROM pedidos WHERE fuente=? AND COALESCE(v,1)=1 AND estado IN ('pendiente','procesando') AND creado > ? ORDER BY creado LIMIT 1", fuente, Date.now() - 30 * 60000).toArray()[0];
       if (enCurso) { if (p.perfil) sql.exec("INSERT OR IGNORE INTO esperan(pedido,perfil) VALUES(?,?)", enCurso.id, p.perfil); return { id: enCurso.id, estado: "pendiente", unida: true }; }
     }
     const id = crypto.randomUUID();
@@ -170,7 +215,8 @@ export class Cocina extends DurableObject {
         if (/^https?:\/\/([a-z0-9-]+\.)*(pinterest\.[a-z.]+|pin\.it)\//i.test(pd0.url || "")) {
           const pin = await this.pinterest(pd0.url);
           const fu = pin.yt ? "yt:" + pin.yt : "pin:" + pin.id;
-          const ya = sql.exec("SELECT id,datos FROM recetas WHERE fuente=? OR fuente=? LIMIT 1", fu, "pin:" + pin.id).toArray()[0];
+          if (pd0.v === 2) { const l = this.lectura(fu) || this.lectura("pin:" + pin.id); if (l) { this.repartir(f, l, pd0.publicar, "biblioteca"); continue; } }
+          const ya = pd0.v === 2 ? null : sql.exec("SELECT id,datos FROM recetas WHERE fuente=? OR fuente=? LIMIT 1", fu, "pin:" + pin.id).toArray()[0];
           if (ya) {
             for (const pf of [f.perfil, ...sql.exec("SELECT perfil FROM esperan WHERE pedido=?", f.id).toArray().map((e) => e.perfil)]) if (pf) sql.exec("INSERT OR IGNORE INTO guardadas(perfil,receta,t) VALUES(?,?,?)", pf, ya.id, Date.now());
             sql.exec("UPDATE pedidos SET estado='lista', salida=?, modelo='biblioteca', fin=?, pedido='', receta=? WHERE id=?", ya.datos, Date.now(), ya.id, f.id);
@@ -185,6 +231,16 @@ export class Cocina extends DurableObject {
         // Si la fuente no era una receta, no se guarda nada en la biblioteca y se avisa.
         const sr = r.texto.match(/"sin_receta"\s*:\s*true/) ? (r.texto.match(/"motivo"\s*:\s*"([^"]{0,200})"/) || [])[1] || "" : null;
         if (sr !== null) throw new Error("Eso no parece una receta" + (sr ? ": " + sr.replace(/\.$/, "") + "." : ".") + " No se cargó nada.");
+        if (pd0.v === 2) {
+          const o = this.leer(r.texto);
+          if (!o) throw new Error("Gemini respondió, pero no devolvió una receta que se pueda leer. Probá de nuevo.");
+          if (extra.foto) o.foto = extra.foto;
+          if (extra.pin) o.pin = extra.pin;
+          const l = { fuente: f.fuente || "", salida: JSON.stringify(o), url: extra.url || (pd0.yt ? "https://www.youtube.com/watch?v=" + pd0.yt : pd0.url || "") };
+          if (l.fuente) sql.exec("INSERT OR REPLACE INTO lecturas(fuente,creado,salida,url) VALUES(?,?,?,?)", l.fuente, Date.now(), l.salida, l.url);
+          this.repartir(f, l, pd0.publicar, r.modelo);
+          continue;
+        }
         const pd = JSON.parse(f.pedido), rid = this.archivar(r.texto, f.perfil || "", f.fuente || "", extra.url || (pd.yt ? "https://www.youtube.com/watch?v=" + pd.yt : pd.url || ""), extra);
         if (rid && (extra.foto || extra.pin)) r.texto = sql.exec("SELECT datos FROM recetas WHERE id=?", rid).one().datos;
         if (rid) for (const e of sql.exec("SELECT perfil FROM esperan WHERE pedido=?", f.id).toArray()) sql.exec("INSERT OR IGNORE INTO guardadas(perfil,receta,t) VALUES(?,?,?)", e.perfil, rid, Date.now());
@@ -210,6 +266,220 @@ export class Cocina extends DurableObject {
     sql.exec("INSERT INTO recetas(id,creado,autor,fuente,nombre,descr,url,datos,foto) VALUES(?,?,?,?,?,?,?,?,?)", id, Date.now(), perfil, fuente, String(o.nombre || "Receta").slice(0, 200), String(o.descripcion || "").slice(0, 400), url, foto || (extra && extra.pin) ? JSON.stringify(o) : texto.slice(a, b + 1), foto);
     if (perfil) sql.exec("INSERT OR IGNORE INTO guardadas(perfil,receta,t) VALUES(?,?,?)", perfil, id, Date.now());
     return id;
+  }
+
+  // =====================================================================
+  // Modelo nuevo (v2). Reglas en MODELO.md.
+  // =====================================================================
+
+  // Número que solo crece: cada cambio se lleva uno, y cada dispositivo pide "lo que cambió desde el último que vi".
+  rev() {
+    const sql = this.ctx.storage.sql, a = sql.exec("SELECT v FROM cuenta WHERE k='rev'").toArray()[0];
+    const v = Math.max(Date.now(), (a ? a.v : 0) + 1);
+    sql.exec("INSERT INTO cuenta(k,v) VALUES('rev',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", v);
+    return v;
+  }
+
+  leer(texto) {
+    const a = texto.indexOf("{"), b = texto.lastIndexOf("}");
+    if (a < 0 || b <= a) return null;
+    let o; try { o = JSON.parse(texto.slice(a, b + 1)); } catch (_) { return null; }
+    return o && Array.isArray(o.partes) && o.partes.length ? o : null;
+  }
+
+  // Lo que ya se leyó de un enlace. También sirve lo que se cargó con el modelo anterior.
+  lectura(fuente) {
+    const sql = this.ctx.storage.sql;
+    const l = sql.exec("SELECT fuente,salida,url FROM lecturas WHERE fuente=?", fuente).toArray()[0];
+    if (l) return l;
+    const v = sql.exec("SELECT datos,url FROM recetas WHERE fuente=? AND fuente!='' LIMIT 1", fuente).toArray()[0];
+    return v && this.leer(v.datos) ? { fuente, salida: v.datos, url: v.url || "" } : null;
+  }
+
+  // Un pedido terminado: cada persona que lo esperaba recibe sus copias.
+  repartir(f, l, publicar, modelo) {
+    const sql = this.ctx.storage.sql, por = {};
+    for (const pf of [f.perfil, ...sql.exec("SELECT perfil FROM esperan WHERE pedido=?", f.id).toArray().map((e) => e.perfil)]) if (pf && !por[pf]) por[pf] = this.entregar(l, pf, publicar);
+    sql.exec("UPDATE pedidos SET estado='lista', salida=?, modelo=?, fin=?, pedido='' WHERE id=?", JSON.stringify(por), modelo || "", Date.now(), f.id);
+  }
+
+  ver2(id, perfil) {
+    const f = this.ctx.storage.sql.exec("SELECT id,estado,salida,error FROM pedidos WHERE id=? AND v=2", id).toArray()[0];
+    if (!f) return null;
+    const o = { id: f.id, estado: f.estado === "procesando" ? "pendiente" : f.estado };
+    if (f.estado === "lista") { let por = {}; try { por = JSON.parse(f.salida); } catch (_) {} o.copias = por[perfil] || []; }
+    if (f.estado === "error") o.error = f.error;
+    return o;
+  }
+
+  nuevaCopia(perfil, c) {
+    const id = c.id || crypto.randomUUID();
+    this.ctx.storage.sql.exec("INSERT INTO copias(id,perfil,tipo,nombre,datos,foto,url,fuente,origen,origen_v,publicada,modificada,fav,creado,rev,borrada) VALUES(?,?,?,?,?,?,?,?,?,?,?,0,0,?,?,0)",
+      id, perfil, c.tipo, String(c.nombre || "Receta").slice(0, 200), JSON.stringify(c.datos), c.foto || "", c.url || "", c.fuente || "", c.origen || "", c.origen_v || 0, c.publicada || "", c.creado || Date.now(), this.rev());
+    return id;
+  }
+
+  // De una lectura a las copias de una persona. Si Gemini separó el plato en partes independientes,
+  // cada parte queda como receta propia y además se arma el plato que las junta.
+  entregar(l, perfil, publicar) {
+    if (!perfil) return [];
+    const sql = this.ctx.storage.sql, o = JSON.parse(l.salida), fu = l.fuente || "";
+    if (fu) { const ya = sql.exec("SELECT id FROM copias WHERE perfil=? AND borrada=0 AND (fuente=? OR fuente LIKE ?) ORDER BY tipo", perfil, fu, fu + "#%").toArray(); if (ya.length) return ya.map((x) => x.id); }
+    const comun = { porciones: o.porciones || 0, canal: o.canal || "" }, foto = o.foto || "";
+    let ids;
+    if (o.partes.length > 1) {
+      const partes = o.partes.map((pt, i) => this.nuevaCopia(perfil, { tipo: "receta", nombre: pt.nombre || o.nombre + " " + (i + 1), foto, url: l.url, fuente: fu ? fu + "#" + (i + 1) : "",
+        datos: { nombre: pt.nombre || "", descripcion: pt.descripcion || "", ...comun, minutos_preparacion: pt.minutos_preparacion ?? null, minutos_coccion: pt.minutos_coccion ?? null, dificultad: pt.dificultad || o.dificultad || "", dudas: [], partes: [pt], foto } }));
+      const plato = this.nuevaCopia(perfil, { tipo: "plato", nombre: o.nombre, foto, url: l.url, fuente: fu,
+        datos: { nombre: o.nombre || "", descripcion: o.descripcion || "", ...comun, minutos_preparacion: o.minutos_preparacion ?? null, minutos_coccion: o.minutos_coccion ?? null, dificultad: o.dificultad || "", dudas: o.dudas || [], recetas: partes, foto, pin: o.pin || "" } });
+      ids = [plato, ...partes];
+    } else ids = [this.nuevaCopia(perfil, { tipo: "receta", nombre: o.nombre, foto, url: l.url, fuente: fu, datos: o })];
+    if (publicar) for (const id of ids) this.publicar(perfil, id);
+    return ids;
+  }
+
+  hay(id) { return id ? this.ctx.storage.sql.exec("SELECT id,version,tipo FROM recetas WHERE id=?", id).toArray()[0] : null; }
+  mia(perfil, id) { return /^[\w-]{8,40}$/.test(String(id || "")) ? this.ctx.storage.sql.exec("SELECT * FROM copias WHERE id=? AND perfil=? AND borrada=0", id, perfil).toArray()[0] : null; }
+
+  // Publicar es opcional. Una copia sin cambios de algo que ya está publicado no se publica dos veces.
+  // Una copia modificada de la receta de otro se publica como remix. La propia, ya publicada, sube de versión.
+  publicar(perfil, copiaId) {
+    const sql = this.ctx.storage.sql, c = this.mia(perfil, copiaId);
+    if (!c) return { error: "No encuentro esa receta entre las tuyas." };
+    sql.exec("UPDATE recetas SET clave=fuente WHERE clave IS NULL AND fuente!=''");
+    let d = JSON.parse(c.datos);
+    if (c.tipo === "plato") {
+      const pub = [];
+      for (const cid of d.recetas || []) { const r = this.publicar(perfil, cid); if (r.receta) pub.push(r.receta); }
+      d = { ...d, recetas: pub };
+    }
+    const datos = JSON.stringify(d), descr = String(d.descripcion || "").slice(0, 400), ahora = Date.now();
+    if (c.publicada && this.hay(c.publicada)) {
+      if (!c.modificada) return { receta: c.publicada, ya: true };
+      sql.exec("UPDATE recetas SET nombre=?, descr=?, datos=?, foto=?, version=COALESCE(version,1)+1, editado=? WHERE id=?", c.nombre, descr, datos, c.foto, ahora, c.publicada);
+      sql.exec("UPDATE copias SET modificada=0, rev=? WHERE id=?", this.rev(), c.id);
+      return { receta: c.publicada, version: this.hay(c.publicada).version };
+    }
+    if (c.origen && !c.modificada && this.hay(c.origen)) return { receta: c.origen, ya: true };
+    if (c.fuente && !c.modificada) {
+      const ya = sql.exec("SELECT id,version FROM recetas WHERE clave=? AND COALESCE(tipo,'receta')=? LIMIT 1", c.fuente, c.tipo).toArray()[0];
+      if (ya) { sql.exec("UPDATE copias SET origen=?, origen_v=?, rev=? WHERE id=?", ya.id, ya.version || 1, this.rev(), c.id); return { receta: ya.id, ya: true }; }
+    }
+    const id = crypto.randomUUID();
+    sql.exec("INSERT INTO recetas(id,creado,autor,fuente,nombre,descr,url,datos,foto,version,editado,tipo,remix_de,clave) VALUES(?,?,?,'',?,?,?,?,?,1,?,?,?,?)", id, ahora, perfil, c.nombre, descr, c.url || "", datos, c.foto || "", ahora, c.tipo, c.modificada ? c.origen || "" : "", c.modificada ? "" : c.fuente || "");
+    sql.exec("UPDATE copias SET publicada=?, modificada=0, rev=? WHERE id=?", id, this.rev(), c.id);
+    return { receta: id, version: 1 };
+  }
+
+  // Quien la publicó la puede sacar de la biblioteca general. Los que la guardaron se quedan con su copia.
+  despublicar(perfil, copiaId) {
+    const sql = this.ctx.storage.sql, c = this.mia(perfil, copiaId);
+    if (!c || !c.publicada) return { ok: true };
+    sql.exec("DELETE FROM guardadas WHERE receta=?", c.publicada);
+    sql.exec("DELETE FROM recetas WHERE id=? AND autor=?", c.publicada, perfil);
+    sql.exec("UPDATE copias SET publicada='', rev=? WHERE id=?", this.rev(), c.id);
+    return { ok: true };
+  }
+
+  // Guardar de la biblioteca general = copiar. De un plato se copian también sus recetas.
+  guardar2(perfil, id, recetaId) {
+    const sql = this.ctx.storage.sql, r = sql.exec("SELECT * FROM recetas WHERE id=?", recetaId).toArray()[0];
+    if (!r) return { error: "Esa receta ya no está en la biblioteca." };
+    const ya = sql.exec("SELECT id FROM copias WHERE perfil=? AND borrada=0 AND (origen=? OR publicada=?) LIMIT 1", perfil, r.id, r.id).toArray()[0];
+    if (ya) return { copia: ya.id, ya: true };
+    if (sql.exec("SELECT COUNT(*) AS n FROM copias WHERE perfil=? AND borrada=0", perfil).one().n >= 3000) return { error: "Llegaste al máximo de recetas guardadas." };
+    let d; try { d = JSON.parse(r.datos); } catch (_) { return { error: "Esa receta no se puede leer." }; }
+    const tipo = r.tipo || "receta";
+    if (tipo === "plato") d = { ...d, recetas: (d.recetas || []).map((pid) => this.guardar2(perfil, null, pid).copia).filter(Boolean) };
+    return { copia: this.nuevaCopia(perfil, { id: id || undefined, tipo, nombre: r.nombre, datos: d, foto: r.foto || d.foto || "", url: r.url || "", fuente: r.clave || r.fuente || "", origen: r.id, origen_v: r.version || 1 }) };
+  }
+
+  // El original cambió y la persona eligió quedarse con la versión nueva.
+  actualizar(perfil, copiaId) {
+    const sql = this.ctx.storage.sql, c = this.mia(perfil, copiaId);
+    if (!c || !c.origen) return { error: "Esa receta no viene de la biblioteca." };
+    const r = sql.exec("SELECT * FROM recetas WHERE id=?", c.origen).toArray()[0];
+    if (!r) return { error: "El original ya no está en la biblioteca." };
+    let d = JSON.parse(r.datos);
+    if ((r.tipo || "receta") === "plato") d = { ...d, recetas: (d.recetas || []).map((pid) => this.guardar2(perfil, null, pid).copia).filter(Boolean) };
+    sql.exec("UPDATE copias SET nombre=?, datos=?, foto=?, origen_v=?, modificada=0, rev=? WHERE id=?", r.nombre, JSON.stringify(d), r.foto || d.foto || "", r.version || 1, this.rev(), c.id);
+    return { ok: true, version: r.version || 1 };
+  }
+
+  // Todo lo de una persona que cambió desde "desde". Así cada dispositivo mantiene su copia local y funciona sin conexión.
+  estado(perfil, desde) {
+    const sql = this.ctx.storage.sql;
+    // Lo que la persona tenía con el modelo anterior (o carga con la app anterior) pasa a ser copia suya.
+    for (const g of sql.exec("SELECT r.*, g.t FROM guardadas g JOIN recetas r ON r.id=g.receta WHERE g.perfil=? AND NOT EXISTS (SELECT 1 FROM copias c WHERE c.perfil=g.perfil AND (c.origen=g.receta OR c.publicada=g.receta))", perfil).toArray()) {
+      let d; try { d = JSON.parse(g.datos); } catch (_) { continue; }
+      const propia = g.autor === perfil;
+      this.nuevaCopia(perfil, { tipo: g.tipo || "receta", nombre: g.nombre, datos: d, foto: g.foto || "", url: g.url || "", fuente: g.clave || g.fuente || "", origen: propia ? "" : g.id, origen_v: propia ? 0 : g.version || 1, publicada: propia ? g.id : "", creado: g.t });
+    }
+    const copias = sql.exec("SELECT id,tipo,nombre,datos,foto,url,fuente,origen,origen_v,publicada,modificada,fav,creado,rev,borrada FROM copias WHERE perfil=? AND rev>? ORDER BY rev", perfil, desde).toArray()
+      .map((c) => (c.borrada ? { id: c.id, borrada: true, rev: c.rev } : { ...c, borrada: false, modificada: !!c.modificada, fav: !!c.fav }));
+    const listas = sql.exec("SELECT id,nombre,orden,items,creado,rev,borrada FROM listas WHERE perfil=? AND rev>? ORDER BY rev", perfil, desde).toArray()
+      .map((x) => (x.borrada ? { id: x.id, borrada: true, rev: x.rev } : { ...x, borrada: false, items: JSON.parse(x.items || "[]") }));
+    // Versión actual de cada original: si es mayor que la de la copia, la app avisa "actualizada". 0 = el original ya no está.
+    const origenes = {};
+    for (const x of sql.exec("SELECT DISTINCT c.origen AS id, COALESCE(r.version,1) AS v, r.id AS esta FROM copias c LEFT JOIN recetas r ON r.id=c.origen WHERE c.perfil=? AND c.borrada=0 AND c.origen!=''", perfil).toArray()) origenes[x.id] = x.esta ? x.v : 0;
+    const a = sql.exec("SELECT v FROM cuenta WHERE k='rev'").toArray()[0];
+    return { rev: a ? a.v : 0, copias, listas, origenes };
+  }
+
+  // Cambios que manda un dispositivo (también los que hizo sin conexión). Los ids los pone el dispositivo; repetir un cambio no rompe nada.
+  cambios(perfil, ops) {
+    const sql = this.ctx.storage.sql, ID = /^[\w-]{8,40}$/, res = [];
+    for (const op of ops) {
+      let r;
+      try {
+        const id = String((op && op.id) || "");
+        if (!op || !ID.test(id)) r = { error: "Cambio mal formado." };
+        else if (op.op === "copia.poner") {
+          const tipo = op.tipo === "plato" ? "plato" : "receta";
+          let d = op.datos && typeof op.datos === "object" ? op.datos : null;
+          if (d && tipo === "plato") d = { ...d, recetas: (Array.isArray(d.recetas) ? d.recetas : []).filter((x) => { const c = this.mia(perfil, x); return c && c.tipo === "receta"; }).slice(0, 12) };
+          const datos = d ? JSON.stringify(d) : "", otro = sql.exec("SELECT perfil,origen,publicada FROM copias WHERE id=?", id).toArray()[0];
+          if (!d || datos.length > 300000) r = { error: "La receta está vacía o es demasiado grande." };
+          else if (tipo === "plato" && d.recetas.length < 2) r = { error: "Un plato necesita al menos dos recetas tuyas." };
+          else if (otro && otro.perfil !== perfil) r = { error: "Ese id ya está en uso." };
+          else if (otro) { sql.exec("UPDATE copias SET nombre=?, datos=?, foto=?, modificada=?, borrada=0, rev=? WHERE id=?", String(op.nombre || d.nombre || "Receta").slice(0, 200), datos, String(op.foto || d.foto || "").slice(0, 600), otro.origen || otro.publicada ? 1 : 0, this.rev(), id); r = { ok: true }; }
+          else if (sql.exec("SELECT COUNT(*) AS n FROM copias WHERE perfil=? AND borrada=0", perfil).one().n >= 3000) r = { error: "Llegaste al máximo de recetas guardadas." };
+          else { this.nuevaCopia(perfil, { id, tipo, nombre: op.nombre || d.nombre, datos: d, foto: String(op.foto || d.foto || "").slice(0, 600), url: String(op.url || "").slice(0, 600) }); r = { ok: true }; }
+        }
+        else if (op.op === "copia.borrar") { const c = this.mia(perfil, id); if (c) { if (c.publicada) this.despublicar(perfil, id); sql.exec("UPDATE copias SET borrada=1, datos='', rev=? WHERE id=?", this.rev(), id); } r = { ok: true }; }
+        else if (op.op === "copia.fav") { if (this.mia(perfil, id)) sql.exec("UPDATE copias SET fav=?, rev=? WHERE id=?", op.fav ? 1 : 0, this.rev(), id); r = { ok: true }; }
+        else if (op.op === "guardar") r = this.guardar2(perfil, id, String(op.receta || ""));
+        else if (op.op === "actualizar") r = this.actualizar(perfil, id);
+        else if (op.op === "publicar") r = this.publicar(perfil, id);
+        else if (op.op === "despublicar") r = this.despublicar(perfil, id);
+        else if (op.op === "lista.poner") {
+          const nombre = String(op.nombre || "").trim().slice(0, 60), items = (Array.isArray(op.items) ? op.items : []).filter((x) => ID.test(String(x))).slice(0, 500), otro = sql.exec("SELECT perfil FROM listas WHERE id=?", id).toArray()[0];
+          if (!nombre) r = { error: "La lista necesita un nombre." };
+          else if (otro && otro.perfil !== perfil) r = { error: "Ese id ya está en uso." };
+          else if (!otro && sql.exec("SELECT COUNT(*) AS n FROM listas WHERE perfil=? AND borrada=0", perfil).one().n >= 100) r = { error: "Llegaste al máximo de listas." };
+          else { sql.exec("INSERT INTO listas(id,perfil,nombre,orden,items,creado,rev,borrada) VALUES(?,?,?,?,?,?,?,0) ON CONFLICT(id) DO UPDATE SET nombre=excluded.nombre, orden=excluded.orden, items=excluded.items, rev=excluded.rev, borrada=0", id, perfil, nombre, Number(op.orden) || 0, JSON.stringify(items), Date.now(), this.rev()); r = { ok: true }; }
+        }
+        else if (op.op === "lista.borrar") { sql.exec("UPDATE listas SET borrada=1, items='[]', rev=? WHERE id=? AND perfil=?", this.rev(), id, perfil); r = { ok: true }; }
+        else r = { error: "No conozco ese cambio." };
+      } catch (e) { r = { error: "No se pudo aplicar." }; }
+      res.push(r);
+    }
+    const a = sql.exec("SELECT v FROM cuenta WHERE k='rev'").toArray()[0];
+    return { rev: a ? a.v : 0, res };
+  }
+
+  // La biblioteca general: solo lo que alguien publicó.
+  biblioteca2(perfil, q) {
+    const sql = this.ctx.storage.sql, like = "%" + q.replace(/[%_\\]/g, "\\$&") + "%";
+    const rs = sql.exec("SELECT r.id,r.creado,r.nombre,r.descr,r.url,r.foto,COALESCE(r.tipo,'receta') AS tipo,COALESCE(r.version,1) AS version,COALESCE(r.remix_de,'') AS remix_de,p.nombre AS autorNombre,(r.autor=?) AS propia,(SELECT COUNT(*) FROM copias c WHERE c.origen=r.id AND c.borrada=0) AS guardados,(SELECT COUNT(*) FROM copias c WHERE c.perfil=? AND c.borrada=0 AND (c.origen=r.id OR c.publicada=r.id)) AS mia FROM recetas r LEFT JOIN perfiles p ON p.id=r.autor WHERE (?='' OR r.nombre LIKE ? ESCAPE '\\' OR r.descr LIKE ? ESCAPE '\\') ORDER BY r.creado DESC LIMIT 300", perfil, perfil, q, like, like).toArray();
+    return { recetas: rs.map((r) => ({ ...r, mia: !!r.mia, propia: !!r.propia })) };
+  }
+
+  publicada(id) {
+    const sql = this.ctx.storage.sql, r = sql.exec("SELECT r.id,r.creado,r.nombre,r.url,r.foto,COALESCE(r.tipo,'receta') AS tipo,COALESCE(r.version,1) AS version,COALESCE(r.remix_de,'') AS remix_de,p.nombre AS autorNombre,r.datos FROM recetas r LEFT JOIN perfiles p ON p.id=r.autor WHERE r.id=?", id).toArray()[0];
+    if (!r) return null;
+    if (r.tipo === "plato") { let d = {}; try { d = JSON.parse(r.datos); } catch (_) {} r.partes = (d.recetas || []).map((pid) => sql.exec("SELECT id,nombre,foto FROM recetas WHERE id=?", pid).toArray()[0]).filter(Boolean); }
+    return r;
   }
 
   llave() { const a = new Uint8Array(24); crypto.getRandomValues(a); return Array.from(a, (x) => x.toString(16).padStart(2, "0")).join(""); }
@@ -274,7 +544,7 @@ export class Cocina extends DurableObject {
   }
 
   biblioteca(perfil) {
-    const rs = this.ctx.storage.sql.exec("SELECT r.id,r.creado,r.nombre,r.descr,r.url,r.foto,r.autor,p.nombre AS autorNombre,(SELECT COUNT(*) FROM guardadas g WHERE g.receta=r.id AND g.perfil=?) AS mia FROM recetas r LEFT JOIN perfiles p ON p.id=r.autor ORDER BY r.creado DESC LIMIT 500", perfil).toArray();
+    const rs = this.ctx.storage.sql.exec("SELECT r.id,r.creado,r.nombre,r.descr,r.url,r.foto,r.autor,p.nombre AS autorNombre,(SELECT COUNT(*) FROM guardadas g WHERE g.receta=r.id AND g.perfil=?) AS mia FROM recetas r LEFT JOIN perfiles p ON p.id=r.autor WHERE COALESCE(r.tipo,'receta')='receta' ORDER BY r.creado DESC LIMIT 500", perfil).toArray();
     return { recetas: rs.map((r) => ({ ...r, mia: !!r.mia })) };
   }
 
@@ -287,7 +557,7 @@ export class Cocina extends DurableObject {
     if (!perfil || !receta) return { error: "Faltan datos." };
     const sql = this.ctx.storage.sql;
     if (quitar) { sql.exec("DELETE FROM guardadas WHERE perfil=? AND receta=?", perfil, receta); return { ok: true }; }
-    if (!sql.exec("SELECT id FROM recetas WHERE id=?", receta).toArray()[0]) return { error: "Esa receta ya no está en la biblioteca." };
+    if (!sql.exec("SELECT id FROM recetas WHERE id=? AND COALESCE(tipo,'receta')='receta'", receta).toArray()[0]) return { error: "Esa receta ya no está en la biblioteca." };
     sql.exec("INSERT OR IGNORE INTO guardadas(perfil,receta,t) VALUES(?,?,?)", perfil, receta, Date.now());
     return { ok: true };
   }
@@ -301,7 +571,7 @@ export class Cocina extends DurableObject {
   }
 
   receta(id) {
-    const r = this.ctx.storage.sql.exec("SELECT r.id,r.creado,r.nombre,r.url,r.autor,p.nombre AS autorNombre,r.datos FROM recetas r LEFT JOIN perfiles p ON p.id=r.autor WHERE r.id=?", id).toArray()[0];
+    const r = this.ctx.storage.sql.exec("SELECT r.id,r.creado,r.nombre,r.url,r.autor,p.nombre AS autorNombre,r.datos FROM recetas r LEFT JOIN perfiles p ON p.id=r.autor WHERE r.id=? AND COALESCE(r.tipo,'receta')='receta'", id).toArray()[0];
     return r || null;
   }
 
