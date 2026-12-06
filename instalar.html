@@ -101,7 +101,7 @@ footer{margin-top:auto;text-align:center;font-size:13px;color:#605A54;padding-to
     var o=null; try{o=JSON.parse(decodeURIComponent(escape(atob(m[1]))))}catch(_){}
     if(!o||!/^https?:\/\//.test(o.s||"")||!o.i)return;
     var d={}; try{d=JSON.parse(localStorage.getItem("smagsbord1")||"{}")||{}}catch(_){d={}}
-    if(d.tok||d.cod)return; // este dispositivo ya tiene una cuenta: el enlace lo resuelve la app al abrirse
+    if(d.tok||d.cod){location.replace("./"+location.hash);return} // este dispositivo ya tiene una cuenta: la app la cambia por la del enlace
     var srv=String(o.s).replace(/\/+$/,"");
     fetch(srv+"/entrar",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({inv:String(o.i),disp:(innerWidth>=900?"Tablet o computadora":"Teléfono")})})
       .then(function(r){return r.json().then(function(j){return {ok:r.ok,j:j}})})
