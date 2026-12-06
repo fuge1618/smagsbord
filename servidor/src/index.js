@@ -33,6 +33,12 @@ export default {
     const cocina = env.COCINA.get(env.COCINA.idFromName("familia"));
     const cuerpo = async () => { try { return await req.json(); } catch (_) { return null; } };
     // Entrar con un enlace personal: no hace falta ningún código. Devuelve la sesión de este dispositivo.
+    // Entrar con el mail que el administrador habilitó en Personas.
+    if (u.pathname === "/entrar-mail" && req.method === "POST") {
+      const b = await cuerpo(); if (!b) return json({ error: "Pedido mal formado." }, 400);
+      const r = await cocina.entrarMail(String(b.mail || "").slice(0, 200), String(b.disp || "").slice(0, 80), req.headers.get("CF-Connecting-IP") || "?");
+      return json(r, r.error ? (r.espera ? 429 : 401) : 200);
+    }
     if (u.pathname === "/entrar" && req.method === "POST") {
       const b = await cuerpo(); if (!b) return json({ error: "Pedido mal formado." }, 400);
       const r = await cocina.entrar(String(b.inv || ""), String(b.disp || "").slice(0, 80));
@@ -142,6 +148,7 @@ export class Cocina extends DurableObject {
     // lecturas: lo que Gemini leyó de cada enlace. No es de nadie: sirve para no volver a procesar el mismo enlace.
     q.exec("CREATE TABLE IF NOT EXISTS lecturas(fuente TEXT PRIMARY KEY, creado INTEGER, salida TEXT, url TEXT)");
     q.exec("CREATE TABLE IF NOT EXISTS cuenta(k TEXT PRIMARY KEY, v INTEGER)");
+    q.exec("CREATE TABLE IF NOT EXISTS intentos(k TEXT, t INTEGER)");
     // recetas pasa a ser "lo publicado en la biblioteca general": tiene versión, tipo (receta o plato) y puede ser un remix de otra.
     for (const c of ["version INTEGER DEFAULT 1", "editado INTEGER", "tipo TEXT DEFAULT 'receta'", "remix_de TEXT DEFAULT ''", "clave TEXT"]) { try { q.exec("ALTER TABLE recetas ADD COLUMN " + c); } catch (_) {} }
     try { q.exec("ALTER TABLE pedidos ADD COLUMN v INTEGER DEFAULT 1"); } catch (_) {}
@@ -493,16 +500,32 @@ export class Cocina extends DurableObject {
     return { id: r.id, nombre: r.nombre };
   }
 
-  entrar(inv, disp) {
-    if (!/^[0-9a-f]{48}$/.test(inv)) return { error: "Ese enlace no es válido." };
+  // Cada dispositivo que entra recibe su propia sesión.
+  sesion(p, disp) {
     const sql = this.ctx.storage.sql;
-    const p = sql.exec("SELECT id,nombre,COALESCE(activa,1) AS activa FROM perfiles WHERE inv=?", inv).toArray()[0];
-    if (!p) return { error: "Ese enlace ya no sirve. Pedile uno nuevo a quien te invitó." };
-    if (!p.activa) return { error: "Tu acceso está anulado." };
     if (sql.exec("SELECT COUNT(*) AS n FROM sesiones WHERE perfil=?", p.id).one().n >= 12) sql.exec("DELETE FROM sesiones WHERE token IN (SELECT token FROM sesiones WHERE perfil=? ORDER BY visto LIMIT 1)", p.id);
     const token = this.llave();
     sql.exec("INSERT INTO sesiones(token,perfil,creado,visto,disp) VALUES(?,?,?,?,?)", token, p.id, Date.now(), Date.now(), disp);
     return { token, perfil: { id: p.id, nombre: p.nombre } };
+  }
+
+  entrar(inv, disp) {
+    if (!/^[0-9a-f]{48}$/.test(inv)) return { error: "Ese enlace no es válido." };
+    const p = this.ctx.storage.sql.exec("SELECT id,nombre,COALESCE(activa,1) AS activa FROM perfiles WHERE inv=?", inv).toArray()[0];
+    if (!p) return { error: "Ese enlace ya no sirve. Pedile uno nuevo a quien te invitó." };
+    if (!p.activa) return { error: "Tu acceso está anulado." };
+    return this.sesion(p, disp);
+  }
+
+  // Entrar escribiendo el mail. Solo sirve para personas que el administrador agregó en Personas y que están activas.
+  // No comprueba que el mail sea de quien lo escribe: por eso se limitan los intentos fallidos.
+  entrarMail(mail, disp, ip) {
+    const sql = this.ctx.storage.sql, m = mail.trim().toLowerCase(), ahora = Date.now();
+    sql.exec("DELETE FROM intentos WHERE t < ?", ahora - 36e5);
+    if (sql.exec("SELECT COUNT(*) AS n FROM intentos WHERE k=?", ip).one().n >= 8) return { error: "Demasiados intentos. Probá de nuevo en una hora.", espera: true };
+    const p = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(m) ? sql.exec("SELECT id,nombre,COALESCE(activa,1) AS activa,inv FROM perfiles WHERE id=? OR lower(mail)=? LIMIT 1", m, m).toArray()[0] : null;
+    if (!p || !p.inv || !p.activa) { sql.exec("INSERT INTO intentos(k,t) VALUES(?,?)", ip, ahora); return { error: "Ese mail no está habilitado. Pedile a quien administra que te agregue." }; }
+    return this.sesion(p, disp);
   }
 
   personas() {
