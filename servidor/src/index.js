@@ -231,9 +231,13 @@ export class Cocina extends DurableObject {
           }
           f.fuente = fu; extra = { foto: pin.foto, url: pin.yt ? "https://www.youtube.com/watch?v=" + pin.yt : pin.link || pd0.url, pin: "https://www.pinterest.com/pin/" + pin.id + "/" };
           pd0.yt = pin.yt; pd0.url = pin.yt ? "" : pin.link; pd0.texto = [pin.texto, pd0.texto].filter(Boolean).join("\n\n");
+          if (!pin.yt) { pd0.video = pin.video || ""; pd0.imagen = pin.foto || ""; extra.conVideo = !!pin.video; }
           f.pedido = JSON.stringify(pd0);
         }
-        const r = await this.gemini(pd0);
+        let r;
+        try { r = await this.gemini(pd0); }
+        catch (e) { if (!pd0.video) throw e; pd0.video = ""; r = await this.gemini(pd0); }
+        if (extra.conVideo && !pd0.video) extra.sinVideo = true;
         if (f.perfil) sql.exec("INSERT INTO uso(perfil,mes,n) VALUES(?,?,1) ON CONFLICT(perfil,mes) DO UPDATE SET n=n+1", f.perfil, new Date().toISOString().slice(0, 7));
         // Si la fuente no era una receta, no se guarda nada en la biblioteca y se avisa.
         const sr = r.texto.match(/"sin_receta"\s*:\s*true/) ? (r.texto.match(/"motivo"\s*:\s*"([^"]{0,200})"/) || [])[1] || "" : null;
@@ -243,6 +247,7 @@ export class Cocina extends DurableObject {
           if (!o) throw new Error("Gemini respondió, pero no devolvió una receta que se pueda leer. Probá de nuevo.");
           if (extra.foto) o.foto = extra.foto;
           if (extra.pin) o.pin = extra.pin;
+          if (extra.sinVideo) o.dudas = ["No pude ver el video del pin: la receta sale de la descripción y de la imagen. Revisala."].concat(Array.isArray(o.dudas) ? o.dudas : []);
           const l = { fuente: f.fuente || "", salida: JSON.stringify(o), url: extra.url || (pd0.yt ? "https://www.youtube.com/watch?v=" + pd0.yt : pd0.url || "") };
           if (l.fuente) sql.exec("INSERT OR REPLACE INTO lecturas(fuente,creado,salida,url) VALUES(?,?,?,?)", l.fuente, Date.now(), l.salida, l.url);
           this.repartir(f, l, pd0.publicar, r.modelo);
@@ -599,6 +604,42 @@ export class Cocina extends DurableObject {
   }
 
   // Pinterest: de un pin salen el enlace a la receta original, el texto, los ingredientes que Pinterest ya reconoció y la foto.
+  // Pasa el video de un pin a Gemini sin guardarlo acá: se lee de Pinterest y se sube en el mismo momento.
+  async subirVideo(url) {
+    const base = this.env.GEMINI_BASE || BASE, raiz = base.replace(/\/v1beta\/?$/, ""), clave = { "x-goog-api-key": this.env.GEMINI_KEY };
+    const v = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36" }, signal: AbortSignal.timeout(120000) });
+    const len = Number(v.headers.get("content-length") || 0);
+    if (!v.ok || !v.body || !len || len > 150e6) { try { await v.body?.cancel(); } catch (_) {} return null; }
+    const ini = await fetch(raiz + "/upload/v1beta/files", { method: "POST", headers: { ...clave, "X-Goog-Upload-Protocol": "resumable", "X-Goog-Upload-Command": "start", "X-Goog-Upload-Header-Content-Length": String(len), "X-Goog-Upload-Header-Content-Type": "video/mp4", "Content-Type": "application/json" }, body: JSON.stringify({ file: { display_name: "pin" } }), signal: AbortSignal.timeout(30000) });
+    const destino = ini.headers.get("x-goog-upload-url"); try { await ini.body?.cancel(); } catch (_) {}
+    if (!ini.ok || !destino) { try { await v.body.cancel(); } catch (_) {} return null; }
+    const paso = new FixedLengthStream(len); v.body.pipeTo(paso.writable).catch(() => {});
+    const fin = await fetch(destino, { method: "POST", headers: { "X-Goog-Upload-Offset": "0", "X-Goog-Upload-Command": "upload, finalize" }, body: paso.readable, signal: AbortSignal.timeout(180000) });
+    let a = ((await fin.json().catch(() => ({}))) || {}).file;
+    if (!fin.ok || !a || !a.uri || !a.name) return null;
+    // Gemini tarda unos segundos en dejar listo un video.
+    for (let i = 0; i < 40 && a.state === "PROCESSING"; i++) {
+      await new Promise((r) => setTimeout(r, 3000));
+      const e = await fetch(raiz + "/v1beta/" + a.name, { headers: clave, signal: AbortSignal.timeout(20000) });
+      const n = await e.json().catch(() => null); if (n && n.name) a = n;
+    }
+    return a.state === "ACTIVE" ? a : null;
+  }
+
+  // Solo se bajan archivos de los servidores de Pinterest (en las pruebas locales, del simulador).
+  dePinterest(u) { return this.env.PIN_BASE ? true : /^https:\/\/[a-z0-9.-]*\.pinimg\.com\//i.test(u || ""); }
+
+  async bajarImagen(url) {
+    if (!this.dePinterest(url)) return null;
+    const r = await fetch(url, { signal: AbortSignal.timeout(30000) });
+    const mime = (r.headers.get("content-type") || "").split(";")[0];
+    if (!r.ok || !/^image\/(jpeg|png|webp)$/.test(mime)) { try { await r.body?.cancel(); } catch (_) {} return null; }
+    const u = new Uint8Array(await r.arrayBuffer());
+    if (!u.length || u.length > 4e6) return null;
+    let t = ""; for (let i = 0; i < u.length; i += 0x8000) t += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000));
+    return { mime, b64: btoa(t) };
+  }
+
   async pinterest(url) {
     const nav = { "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36", "Accept-Language": "es-AR,es;q=0.9" };
     let id = (url.match(/\/pin\/(?:[^/]*--)?(\d+)/) || [])[1];
@@ -614,19 +655,27 @@ export class Cocina extends DurableObject {
     }
     if (!id) throw new Error("No pude reconocer ese enlace de Pinterest. Abrí el pin, tocá Compartir y copiá el enlace desde ahí.");
     const base = this.env.PIN_BASE || "https://widgets.pinterest.com/v3/pidgets/pins/info/";
-    let j;
+    let j, st = 0;
     try {
       const r = await fetch(base + "?pin_ids=" + id, { headers: nav, signal: AbortSignal.timeout(20000) });
+      st = r.status;
       j = await r.json();
-    } catch (_) { throw new Error("Pinterest no respondió. Probá de nuevo en un rato."); }
+    } catch (_) { throw new Error(st ? "Pinterest no le dio el pin al servidor (respuesta " + st + "). Probá de nuevo en un rato." : "Pinterest no respondió. Probá de nuevo en un rato."); }
     const p = j && Array.isArray(j.data) && j.data[0];
-    if (!p || !p.id) throw new Error("Pinterest no me dejó leer ese pin. Puede ser privado o estar borrado.");
+    if (!p || !p.id) throw new Error("Pinterest no me dejó leer ese pin (respuesta " + st + "). Puede ser privado o estar borrado.");
     const dec = (t) => String(t || "").replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(+n)).replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16))).replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&nbsp;/g, " ").trim();
     const rm = p.rich_metadata || {}, rc = rm.recipe || null, L = [];
     const titulo = dec((rc && rc.name) || rm.title || p.title || "");
     if (titulo) L.push("Título del pin: " + titulo);
     const desc = dec(p.description || rm.description || "");
     if (desc) L.push("Descripción del pin: " + desc.slice(0, 3000));
+    // Muchos pines de recetas son videos subidos a Pinterest (sin enlace a ninguna página): el video y los textos van en "story_pin_data".
+    const pags = (p.story_pin_data && p.story_pin_data.pages) || [], listas = [p.videos && p.videos.video_list];
+    const bloques = [];
+    for (const pg of pags) { listas.push(pg.video && pg.video.video_list); for (const b of pg.blocks || []) { listas.push(b.video && b.video.video_list, b.video_data && b.video_data.video_list); const t = dec(b.text || ""); if (t) bloques.push(t); } }
+    if (bloques.length) L.push("Textos escritos sobre el pin:\n- " + bloques.slice(0, 40).join("\n- ").slice(0, 3000));
+    let video = "";
+    for (const vl of listas) { if (!vl || video) continue; const c = Object.values(vl).filter((x) => x && /^https?:\/\/[^?]+\.mp4(\?|$)/.test(x.url || "") && this.dePinterest(x.url)).sort((a, b) => (a.height || 0) - (b.height || 0))[0]; if (c) video = c.url; }
     if (rc) {
       const ings = (rc.categorized_ingredients || []).flatMap((c) => (c.ingredients || []).map((i) => [i.amt, i.unit, dec(i.name)].filter(Boolean).join(" ")));
       if (ings.length) L.push("Ingredientes según Pinterest (pueden venir mal ordenados; corregilos con la fuente si se puede):\n- " + ings.slice(0, 60).join("\n- "));
@@ -636,11 +685,12 @@ export class Cocina extends DurableObject {
       if (mm(t.prep) || mm(t.cook)) L.push("Tiempos: preparación " + mm(t.prep) + " min, cocción " + mm(t.cook) + " min.");
       if (rc.servings_summary && rc.servings_summary.serves) L.push("Porciones: " + rc.servings_summary.serves);
     }
-    const link = /^https?:\/\//.test(p.link || "") && !/pinterest\.|pin\.it/.test(p.link) ? p.link : "";
+    // Las redes sociales no se dejan leer desde afuera: ese enlace no sirve como fuente.
+    const link = /^https?:\/\//.test(p.link || "") && !/pinterest\.|pin\.it|facebook\.|fb\.watch|instagram\.|tiktok\.|threads\.|\/\/(www\.)?(x|twitter)\.com/.test(p.link) ? p.link : "";
     const yt = (link.match(/(?:youtu\.be\/|youtube\.com\/(?:watch\?(?:.*&)?v=|shorts\/|embed\/|live\/))([\w-]{11})/) || [])[1] || "";
     const im = p.images || {}, foto = ((im["564x"] || im["237x"] || im["236x"] || {}).url) || "";
-    if (!link && !rc && desc.length < 80) throw new Error("Ese pin no trae la receta ni un enlace a ella: es solo una imagen" + (p.is_video ? " o un video" : "") + ". Probá con el enlace de la receta original, o subí una captura con «Fotos o video».");
-    return { id: String(p.id), link, yt, foto, texto: L.length ? "Datos tomados del pin de Pinterest:\n" + L.join("\n") : "" };
+    if (!link && !rc && !video && !foto && desc.length < 80) throw new Error("Ese pin no trae nada que se pueda leer: ni receta, ni enlace, ni video, ni imagen.");
+    return { id: String(p.id), link, yt, foto, video: yt ? "" : video, texto: L.length ? "Datos tomados del pin de Pinterest:\n" + L.join("\n") : "" };
   }
 
   async gemini(p) {
@@ -648,6 +698,15 @@ export class Cocina extends DurableObject {
     if (p.yt) partes.push({ file_data: { file_uri: "https://www.youtube.com/watch?v=" + p.yt } });
     if (p.url && !p.yt) partes.push({ text: "La receta está en esta página: " + p.url + (p.texto ? "\n" + p.texto : "") });
     else if (p.texto) partes.push({ text: "Texto que acompaña a la receta: " + p.texto });
+    if (p.video) {
+      const v = await this.subirVideo(p.video).catch(() => null);
+      if (v) partes.push({ file_data: { file_uri: v.uri, mime_type: v.mimeType || v.mime_type || "video/mp4" } }, { text: "El video adjunto es el del pin de Pinterest: la receta está en ese video." });
+      else p.video = "";
+    }
+    if (p.imagen && !p.video) {
+      const im = await this.bajarImagen(p.imagen).catch(() => null);
+      if (im) partes.push({ inline_data: { mime_type: im.mime, data: im.b64 } }, { text: "La imagen adjunta es la del pin. Si la receta está escrita en la imagen, leela de ahí." });
+    }
     const cuerpo = { contents: [{ role: "user", parts: partes }] };
     if (p.url && !p.yt) cuerpo.tools = [{ url_context: {} }];
     const modelos = p.nivel === "pot" ? POTENTES.concat(RAPIDOS) : RAPIDOS;
